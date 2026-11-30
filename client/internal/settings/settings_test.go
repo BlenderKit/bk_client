@@ -19,9 +19,118 @@
 package settings
 
 import (
+	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
+
+func TestFailedSaveRestoresStateAndCanBeRetried(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Store) (Snapshot, error)
+	}{
+		{"shared", func(s *Store) (Snapshot, error) {
+			return s.SetShared(Shared{Server: "https://changed.test", UsageDataOptOut: true})
+		}},
+		{"shared patch", func(s *Store) (Snapshot, error) {
+			server := "https://changed.test"
+			return s.PatchShared(&server, nil)
+		}},
+		{"global variable", func(s *Store) (Snapshot, error) {
+			return s.SetVariable("", "enabled", "true")
+		}},
+		{"offline app variable", func(s *Store) (Snapshot, error) {
+			return s.SetVariable("blender", "options", `{"enabled":true,"count":3}`)
+		}},
+		{"executable", func(s *Store) (Snapshot, error) {
+			return s.SetExecutable("blender", Executable{Path: "new-path", Version: "4.2", Args: []string{"--background"}})
+		}},
+		{"delete variable", func(s *Store) (Snapshot, error) {
+			return s.DeleteVariable("blender", "options")
+		}},
+		{"delete executable", func(s *Store) (Snapshot, error) {
+			return s.DeleteExecutable("blender", "4.2")
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), FileName)
+			s, err := Open(path, "1.10.0", Shared{Server: "https://original.test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.SetVariable("blender", "options", `{"enabled":false,"count":2}`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.SetExecutable("blender", Executable{Path: "old-path", Version: "4.2"}); err != nil {
+				t.Fatal(err)
+			}
+			before := s.Snapshot()
+			blocker := filepath.Join(t.TempDir(), "not-a-directory")
+			if err := os.WriteFile(blocker, []byte("block"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			s.path = filepath.Join(blocker, FileName)
+			snap, err := tt.mutate(s)
+			if err == nil {
+				t.Fatal("expected a persistence error")
+			}
+			if !reflect.DeepEqual(snap, before) || !reflect.DeepEqual(s.Snapshot(), before) {
+				t.Fatal("failed save changed the published snapshot")
+			}
+			s.path = path
+			snap, err = tt.mutate(s)
+			if err != nil {
+				t.Fatalf("retry failed: %v", err)
+			}
+			if snap.Revision != before.Revision+1 {
+				t.Fatalf("retry revision = %d, want %d", snap.Revision, before.Revision+1)
+			}
+			reopened, err := Open(path, "1.10.0", Shared{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(reopened.Snapshot(), snap) {
+				t.Fatal("retry did not persist the new snapshot")
+			}
+		})
+	}
+}
+
+func TestPatchSharedPreservesConcurrentFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	s, err := Open(path, "1.10.0", Shared{Server: "https://original.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, optOut := "https://changed.test", true
+	start := make(chan struct{})
+	errors := make(chan error, 2)
+	go func() {
+		<-start
+		_, err := s.PatchShared(&server, nil)
+		errors <- err
+	}()
+	go func() {
+		<-start
+		_, err := s.PatchShared(nil, &optOut)
+		errors <- err
+	}()
+	close(start)
+	for range 2 {
+		if err := <-errors; err != nil {
+			t.Fatal(err)
+		}
+	}
+	reopened, err := Open(path, "1.10.0", Shared{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reopened.Snapshot().Shared; got.Server != server || !got.UsageDataOptOut {
+		t.Fatalf("concurrent patches lost a field: %+v", got)
+	}
+}
 
 func TestOpenSeedsDefaults(t *testing.T) {
 	path := filepath.Join(t.TempDir(), FileName)

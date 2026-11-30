@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Blendkit Client Status</title>
+<title>Blendkit Client Status &amp; Settings</title>
 <link rel="icon" href="/favicon.ico" />
 <style>
   :root {
@@ -20,22 +20,50 @@
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body {
     margin: 0; background: var(--bg); color: var(--fg);
     font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   }
-  main { max-width: 800px; margin: 0 auto; padding: 2.5rem 1.25rem 3rem; }
+  main { max-width: 1160px; margin: 0 auto; padding: 2.5rem 1.5rem 3rem; }
   header { display: flex; align-items: center; gap: .85rem; margin-bottom: 1.5rem; }
   .logo { width: 34px; height: 39px; flex-shrink: 0; }
   h1 { font-size: 1.65rem; line-height: 1.2; margin: 0; font-weight: 650; letter-spacing: -.03em; }
   .subtitle { color: var(--muted); font-size: .85rem; margin: .15rem 0 0; }
+  .workspace { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 2rem; align-items: start; }
+  .sidebar { position: sticky; top: 1.5rem; }
+  .navigation { display: flex; flex-direction: column; gap: .3rem; }
+  .navigation button {
+    display: flex; align-items: center; justify-content: space-between; gap: .5rem; width: 100%;
+    text-align: left; padding: .65rem .8rem; border-radius: 8px; border-color: transparent;
+  }
+  .navigation button[aria-selected="true"] { background: var(--surface); color: var(--accent); border-color: var(--line); font-weight: 600; }
+  .nav-count, .unsaved-count { font-size: .72rem; color: var(--muted); white-space: nowrap; }
+  .nav-count:empty { display: none; }
+  .unsaved-count { color: var(--warning); }
+  .sidebar-footer { border-top: 1px solid var(--line); margin-top: 1rem; padding: 1rem .8rem 0; }
+  .content, .panel { min-width: 0; }
+  .panel:focus-visible { outline: 2px solid var(--accent); outline-offset: 6px; border-radius: 4px; }
+  .panel-title { font-size: 1.5rem; margin: 0; font-weight: 650; letter-spacing: -.03em; }
+  .panel-description { margin: .35rem 0 1.25rem; color: var(--muted); font-size: .9rem; }
+  .overview-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+  .overview-grid .card { margin: 0; }
+  .client-summary { grid-column: 1 / -1; }
+  .status-pill { border-radius: 999px; padding: .15rem .6rem; font-size: .78rem; background: var(--hover); color: var(--muted); }
+  .status-pill.reachable { background: var(--success-bg); color: var(--success); }
+  .status-pill.failed { background: var(--warning-bg); color: var(--warning); }
+  .overview-software-list { padding-left: 1.2rem; margin: .6rem 0; font-size: .9rem; overflow-wrap: anywhere; }
+  .overview-count { margin: 0; font-weight: 600; }
+  .settings-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin-bottom: 1.25rem; }
+  .settings-toolbar button { flex-shrink: 0; }
+  .settings-toolbar .settings-help { margin: 0; }
   .card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 1.25rem 1.4rem; margin-top: 1rem; }
   .card-heading { display: flex; align-items: center; justify-content: space-between; gap: .75rem; margin-bottom: .85rem; }
-  h2 { font-size: 1rem; font-weight: 650; margin: 0; letter-spacing: -.01em; }
+  .card-heading h3 { font-size: 1rem; font-weight: 650; margin: 0; letter-spacing: -.01em; }
   .block + .block { border-top: 1px solid var(--line); padding-top: 1rem; margin-top: 1rem; }
   h3 { margin: 0 0 .5rem; font-size: 1.1rem; line-height: 1.35; font-weight: 600; letter-spacing: -.02em; overflow-wrap: anywhere; }
   h3 .sub { font-weight: 400; }
-  .actions { margin-top: 1rem; }
+  .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem; }
   dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .25rem 1.5rem; margin: 0; font-size: .92rem; }
   dt { color: var(--muted); }
   dt[title] { cursor: help; text-decoration: underline dotted; text-underline-offset: .2em; }
@@ -76,6 +104,34 @@
   .network-host { grid-column: 1 / -1; color: var(--muted); overflow-wrap: anywhere; }
   .network-status.failed { color: var(--warning); }
   .network-detail { margin: .7rem 0 0; }
+  .settings-help, .setting-hint { color: var(--muted); font-size: .85rem; margin: .5rem 0; }
+  .settings-group { border-top: 1px solid var(--line); padding-top: 1rem; margin-top: 1rem; }
+  .settings-group:first-child { border-top: 0; padding-top: 0; margin-top: 0; }
+  .settings-group summary { cursor: pointer; font-weight: 600; overflow-wrap: anywhere; }
+  .setting { border-top: 1px solid var(--line); margin-top: .9rem; padding-top: .9rem; }
+  .setting label { display: block; font-size: .9rem; overflow-wrap: anywhere; }
+  .setting input:not([type="checkbox"]), .setting textarea {
+    display: block; width: 100%; margin-top: .35rem; padding: .5rem .65rem;
+    background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; font: inherit;
+  }
+  .setting textarea { resize: vertical; font-family: ui-monospace, monospace; font-size: .85rem; }
+  .setting input[type="checkbox"] { margin-right: .5rem; }
+  .setting input:focus-visible, .setting textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .setting-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .65rem; }
+  .setting-status { font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
+  .setting-status.err, #settings-notice.err { color: var(--danger); }
+  @media (max-width: 760px) {
+    main { padding-top: 1.5rem; }
+    .workspace { grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
+    .sidebar { position: static; min-width: 0; }
+    .navigation { flex-direction: row; overflow-x: auto; padding: .2rem; }
+    .navigation button { flex: 0 0 auto; width: auto; white-space: nowrap; }
+    .sidebar-footer { margin-top: .6rem; padding: .6rem .2rem 0; text-align: right; }
+  }
+  @media (max-width: 560px) {
+    .overview-grid { grid-template-columns: minmax(0, 1fr); }
+    .settings-toolbar { align-items: start; flex-wrap: wrap; gap: .5rem; }
+  }
   @media (max-width: 400px) {
     main { padding: 1.25rem 1rem; }
     .card { padding: 1rem; }
@@ -89,33 +145,118 @@
 <main>
   <header>
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 276.67 319.87" class="logo" aria-hidden="true"><defs><linearGradient id="b" x1="351.7" x2="376.03" y1="172.76" y2="435.53" gradientTransform="translate(-224.39 -146.3)" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#28afdf"/><stop offset=".112" stop-color="#48b1ba"/><stop offset=".199" stop-color="#53b2a3"/><stop offset=".309" stop-color="#5fb47d"/><stop offset=".388" stop-color="#66b557"/><stop offset=".416" stop-color="#6db34a"/><stop offset=".557" stop-color="#9e9c42"/><stop offset=".722" stop-color="#c67937"/><stop offset=".846" stop-color="#de522d"/><stop offset="1" stop-color="#ed1f24"/></linearGradient><clipPath id="a"><path d="m138.93 320.42 138.33-79.97V80.52L138.93.55.59 80.52v159.93z"/></clipPath></defs><g clip-path="url(#a)" transform="translate(-.59 -.55)"><path fill="url(#b)" d="M-71.81-50.57h421.47v422.11H-71.81z" transform="rotate(-44.4 138.93 160.49)"/></g></svg>
-    <div><h1>Blendkit Client</h1><p class="subtitle">Client status &amp; connectivity</p></div>
+    <div><h1>Blendkit Client</h1><p class="subtitle">Client status, connectivity &amp; settings</p></div>
   </header>
-  <div id="notice" role="status"></div>
+  <div class="workspace">
+    <aside class="sidebar" aria-label="Client navigation">
+      <div class="navigation" role="tablist" aria-label="Client sections" aria-orientation="vertical">
+        <button id="tab-overview" role="tab" data-panel="overview" aria-controls="panel-overview" aria-selected="true" tabindex="0">Overview</button>
+        <button id="tab-connected-apps" role="tab" data-panel="connected-apps" aria-controls="panel-connected-apps" aria-selected="false" tabindex="-1">Connected apps <span id="connected-count" class="nav-count"></span></button>
+        <button id="tab-network" role="tab" data-panel="network" aria-controls="panel-network" aria-selected="false" tabindex="-1">Network</button>
+        <button id="tab-client-settings" role="tab" data-panel="client-settings" aria-controls="panel-client-settings" aria-selected="false" tabindex="-1">Client settings <span class="unsaved-count" hidden></span></button>
+        <button id="tab-app-settings" role="tab" data-panel="app-settings" aria-controls="panel-app-settings" aria-selected="false" tabindex="-1">App settings <span class="unsaved-count" hidden></span></button>
+        <button id="tab-executables" role="tab" data-panel="executables" aria-controls="panel-executables" aria-selected="false" tabindex="-1">Executables <span class="unsaved-count" hidden></span></button>
+        <button id="tab-advanced" role="tab" data-panel="advanced" aria-controls="panel-advanced" aria-selected="false" tabindex="-1">Advanced <span class="unsaved-count" hidden></span></button>
+      </div>
+      <div class="sidebar-footer" id="client-actions"><button id="quit" class="danger">Quit Client</button></div>
+    </aside>
+    <div class="content">
+      <div id="notice" role="status"></div>
+      <div id="settings-toolbar" class="settings-toolbar" hidden>
+        <p id="settings-notice" class="settings-help" role="status">Loading settings...</p>
+        <button id="reload-settings">Reload settings</button>
+      </div>
+      <div id="settings-content">
+        <section id="panel-overview" class="panel" role="tabpanel" aria-labelledby="tab-overview" tabindex="0">
+          <h2 class="panel-title">Overview</h2>
+          <p class="panel-description">Client status and the things that need your attention.</p>
+          <div class="overview-grid">
+            <section class="card client-summary" aria-labelledby="overview-client-heading">
+              <div class="card-heading"><h3 id="overview-client-heading">Client</h3><span id="overview-client-state" class="status-pill">Connecting...</span></div>
+              <dl>
+                <dt>Version</dt><dd id="overview-version"></dd>
+                <dt>Server</dt><dd id="overview-server">Loading settings...</dd>
+                <dt>Port</dt><dd id="overview-port"></dd>
+              </dl>
+              <div class="actions"><button id="edit-settings" data-go="client-settings">Edit settings</button><button data-go="advanced">Client details</button></div>
+            </section>
+            <section class="card" aria-labelledby="overview-network-heading">
+              <div class="card-heading"><h3 id="overview-network-heading">Connectivity</h3></div>
+              <div class="network-summary" role="status"><span id="overview-network-icon" class="status-icon" aria-hidden="true">·</span><span id="overview-network-summary">Checking network connectivity...</span></div>
+              <p id="overview-network-time" class="network-time"></p>
+              <div class="actions"><button data-go="network">View network details</button></div>
+            </section>
+            <section class="card" aria-labelledby="overview-software-heading">
+              <div class="card-heading"><h3 id="overview-software-heading">Connected apps</h3></div>
+              <p id="overview-software-count" class="overview-count">Checking connected apps...</p>
+              <ul id="overview-softwares" class="overview-software-list"></ul>
+              <div class="actions"><button data-go="connected-apps">View connected apps</button></div>
+            </section>
+          </div>
+        </section>
 
-  <section class="card" aria-labelledby="client-heading">
-    <div class="card-heading"><h2 id="client-heading">Client information</h2></div>
-    <dl id="client" aria-label="Client information"></dl>
-    <div class="actions" id="client-actions"><button id="quit" class="danger">Quit Client</button></div>
-  </section>
+        <section id="panel-connected-apps" class="panel" role="tabpanel" aria-labelledby="tab-connected-apps" tabindex="0" hidden>
+          <h2 class="panel-title">Connected apps</h2>
+          <p class="panel-description">Live connections to this Client. Saved preferences are managed separately in App settings.</p>
+          <section class="card" aria-labelledby="sw-heading">
+            <div class="card-heading"><h3 id="sw-heading">Connected software</h3></div>
+            <div id="softwares"></div>
+          </section>
+        </section>
 
-  <section class="card" aria-labelledby="network-heading">
-    <div class="card-heading"><h2 id="network-heading">Network connectivity</h2></div>
-    <div class="network-summary" role="status"><span id="network-icon" class="status-icon" aria-hidden="true">·</span><span id="network-summary">Checking network connectivity…</span></div>
-    <p id="network-time" class="network-time"></p>
-    <ul id="network-chips" class="network-chips" aria-label="Domain reachability"></ul>
-    <div id="network-failures" class="network-failures"></div>
-    <details class="network-details">
-      <summary>Connection details</summary>
-      <ul id="network-list" class="network-list"></ul>
-      <p class="network-detail">Checks run at startup and hourly using the Client's proxy and TLS settings. Host reachability does not verify access to thumbnails or signed downloads. Optional services and individual fallback failures do not trigger a tray warning.</p>
-    </details>
-  </section>
+        <section id="panel-network" class="panel" role="tabpanel" aria-labelledby="tab-network" tabindex="0" hidden>
+          <h2 class="panel-title">Network</h2>
+          <p class="panel-description">Host reachability and connection diagnostics.</p>
+          <section class="card" aria-labelledby="network-heading">
+            <div class="card-heading"><h3 id="network-heading">Network connectivity</h3></div>
+            <div class="network-summary" role="status"><span id="network-icon" class="status-icon" aria-hidden="true">·</span><span id="network-summary">Checking network connectivity…</span></div>
+            <p id="network-time" class="network-time"></p>
+            <ul id="network-chips" class="network-chips" aria-label="Domain reachability"></ul>
+            <div id="network-failures" class="network-failures"></div>
+            <details class="network-details" open>
+              <summary>Connection details</summary>
+              <ul id="network-list" class="network-list"></ul>
+              <p class="network-detail">Checks run at startup and hourly using the Client's proxy and TLS settings. Host reachability does not verify access to thumbnails or signed downloads. Optional services and individual fallback failures do not trigger a tray warning.</p>
+            </details>
+          </section>
+        </section>
 
-  <section class="card" aria-labelledby="sw-heading">
-    <div class="card-heading"><h2 id="sw-heading">Connected software</h2></div>
-    <div id="softwares"></div>
-  </section>
+        <section id="panel-client-settings" class="panel" role="tabpanel" aria-labelledby="tab-client-settings" tabindex="0" data-settings hidden>
+          <h2 class="panel-title">Client settings</h2>
+          <p class="panel-description">Shared with all apps. Server changes apply to new Client requests immediately and to connected apps on their next settings sync.</p>
+          <div class="card" id="shared-settings"></div>
+          <p class="settings-help">Save each setting separately. Startup options such as proxy, TLS and port are not edited here.</p>
+        </section>
+
+        <section id="panel-app-settings" class="panel" role="tabpanel" aria-labelledby="tab-app-settings" tabindex="0" data-settings hidden>
+          <h2 class="panel-title">App settings</h2>
+          <p class="panel-description">Saved preferences for every known app, even when it is offline. Expand an app to edit its settings.</p>
+          <div class="card" id="app-settings"></div>
+          <p class="settings-help">Values keep their existing string-backed storage format. App-specific validation rules are not available to the Client.</p>
+        </section>
+
+        <section id="panel-executables" class="panel" role="tabpanel" aria-labelledby="tab-executables" tabindex="0" data-settings hidden>
+          <h2 class="panel-title">Executables</h2>
+          <p class="panel-description">Paths and default arguments for registered app versions. Names and versions identify an existing registration and are not changed here.</p>
+          <div class="card" id="executable-settings"></div>
+        </section>
+
+        <section id="panel-advanced" class="panel" role="tabpanel" aria-labelledby="tab-advanced" tabindex="0" data-settings hidden>
+          <h2 class="panel-title">Advanced</h2>
+          <p class="panel-description">Client information for troubleshooting and free-form global variables.</p>
+          <section class="card" aria-labelledby="client-heading">
+            <div class="card-heading"><h3 id="client-heading">Client information</h3></div>
+            <dl id="client" aria-label="Client information"></dl>
+          </section>
+          <section class="card" aria-labelledby="global-heading">
+            <div class="card-heading"><h3 id="global-heading">Global variables</h3></div>
+            <p class="settings-help">Client-wide values that are not associated with an app.</p>
+            <div id="global-settings"></div>
+          </section>
+        </section>
+      </div>
+    </div>
+  </div>
 </main>
 
 <script>
@@ -132,6 +273,55 @@
   const LAST_KEYS = ["pid", "appID"];
 
   const $ = (id) => document.getElementById(id);
+  const panelTabs = [...document.querySelectorAll('[role="tab"]')];
+  const compactNavigation = matchMedia("(max-width: 760px)");
+  let currentPanel = "overview";
+
+  function updateSettingsToolbar() {
+    $("settings-toolbar").hidden = !settingsError && !$(`panel-${currentPanel}`).hasAttribute("data-settings");
+  }
+
+  function selectPanel(name, navigate = false, focus = false) {
+    const selected = panelTabs.find((tab) => tab.dataset.panel === name) || panelTabs[0];
+    currentPanel = selected.dataset.panel;
+    for (const tab of panelTabs) {
+      const active = tab === selected;
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+      $(tab.getAttribute("aria-controls")).hidden = !active;
+    }
+    updateSettingsToolbar();
+    if (navigate) {
+      if (location.hash !== `#${currentPanel}`) history.pushState(null, "", `#${currentPanel}`);
+      window.scrollTo(0, 0);
+    }
+    if (focus) $(`panel-${currentPanel}`).focus({ preventScroll: true });
+  }
+
+  function updateNavigationOrientation() {
+    document.querySelector('[role="tablist"]').setAttribute("aria-orientation", compactNavigation.matches ? "horizontal" : "vertical");
+  }
+  updateNavigationOrientation();
+  compactNavigation.addEventListener("change", updateNavigationOrientation);
+  for (const tab of panelTabs) {
+    tab.onclick = () => selectPanel(tab.dataset.panel, true);
+    tab.onkeydown = (event) => {
+      const arrows = compactNavigation.matches ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
+      let index = panelTabs.indexOf(tab);
+      if (event.key === "Home") index = 0;
+      else if (event.key === "End") index = panelTabs.length - 1;
+      else if (arrows.includes(event.key)) index = (index + (event.key === arrows[0] ? -1 : 1) + panelTabs.length) % panelTabs.length;
+      else return;
+      event.preventDefault();
+      panelTabs[index].focus();
+      selectPanel(panelTabs[index].dataset.panel, true);
+    };
+  }
+  for (const button of document.querySelectorAll("[data-go]")) {
+    button.onclick = () => selectPanel(button.dataset.go, true, true);
+  }
+  addEventListener("popstate", () => selectPanel(location.hash.slice(1)));
+  addEventListener("hashchange", () => selectPanel(location.hash.slice(1)));
 
   function fields(dl, obj, skip = []) {
     dl.replaceChildren();
@@ -161,7 +351,268 @@
       body: JSON.stringify(body || {}),
     });
     if (!resp.ok) throw new Error(`${resp.status} ${await resp.text()}`);
+    return resp;
   }
+
+  const settingForms = new Set();
+  let loadingSettings = false;
+  let settingsLoaded = false;
+  let settingsError = false;
+
+  function updateDirtyIndicators() {
+    for (const tab of panelTabs) {
+      const badge = tab.querySelector(".unsaved-count");
+      if (!badge) continue;
+      const count = [...settingForms].filter((state) => state.dirty && state.panel === tab.getAttribute("aria-controls")).length;
+      badge.hidden = count === 0;
+      badge.textContent = count ? `${count} unsaved` : "";
+    }
+  }
+
+  function valueType(value) {
+    if (value === null) return "null";
+    return Array.isArray(value) ? "array" : typeof value;
+  }
+
+  function control(labelText, value, type = "text") {
+    const label = document.createElement("label");
+    const input = document.createElement(type === "boolean" ? "input" : "textarea");
+    label.append(document.createTextNode(labelText));
+    if (type === "boolean") {
+      input.type = "checkbox";
+      input.checked = value;
+      label.prepend(input);
+    } else {
+      input.rows = type === "array" || type === "object" ? 4 : value.includes("\n") ? 3 : 1;
+      input.value = value;
+      input.spellcheck = false;
+      label.append(input);
+    }
+    return { label, input, read: () => type === "boolean" ? input.checked : input.value };
+  }
+
+  function variableControl(name, value) {
+    let type = "string";
+    try {
+      type = valueType(JSON.parse(value));
+    } catch {
+      // Free-form strings need not be JSON.
+    }
+    const field = control(name, type === "boolean" ? JSON.parse(value) : value, type);
+    const read = field.read;
+    field.read = () => {
+      const edited = read();
+      if (type === "string") return edited;
+      if (type === "boolean") return edited === JSON.parse(value) ? value : String(edited);
+      let parsed;
+      try {
+        parsed = JSON.parse(edited);
+      } catch {
+        throw new Error(`Enter valid JSON (${type}).`);
+      }
+      if (valueType(parsed) !== type) throw new Error(`Keep the JSON value type: ${type}.`);
+      // Keep the original text, including number precision and JSON formatting.
+      return edited;
+    };
+    field.hint = type === "string" ? "Stored as text."
+      : `Stored as text containing JSON (${type}). The outer JSON type is preserved.`;
+    return field;
+  }
+
+  function settingForm(parent, fields, save) {
+    const form = document.createElement("form");
+    form.className = "setting";
+    const state = { dirty: false, saving: false, panel: parent.closest('[role="tabpanel"]').id };
+    settingForms.add(state);
+    const controls = [];
+    for (const field of fields) {
+      form.append(field.label);
+      controls.push(field.input);
+      if (field.hint) {
+        const hint = document.createElement("p");
+        hint.className = "setting-hint";
+        hint.textContent = field.hint;
+        form.append(hint);
+      }
+    }
+    const actions = document.createElement("div");
+    actions.className = "setting-actions";
+    const submit = document.createElement("button");
+    submit.type = "submit";
+    submit.textContent = "Save";
+    submit.disabled = true;
+    const reset = document.createElement("button");
+    reset.type = "reset";
+    reset.textContent = "Reset";
+    reset.disabled = true;
+    const status = document.createElement("span");
+    status.className = "setting-status";
+    status.setAttribute("role", "status");
+    actions.append(submit, reset, status);
+    form.append(actions);
+    form.oninput = () => {
+      state.dirty = true;
+      submit.disabled = reset.disabled = false;
+      status.className = "setting-status";
+      status.textContent = "Unsaved changes";
+      updateDirtyIndicators();
+    };
+    form.onreset = () => {
+      state.dirty = false;
+      submit.disabled = reset.disabled = true;
+      status.textContent = "";
+      updateDirtyIndicators();
+    };
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      if (state.saving) return;
+      try {
+        const values = fields.map((field) => field.read());
+        state.saving = true;
+        [...controls, submit, reset].forEach((el) => { el.disabled = true; });
+        status.className = "setting-status";
+        status.textContent = "Saving...";
+        await save(values);
+        for (const input of controls) {
+          if (input.type === "checkbox") input.defaultChecked = input.checked;
+          else input.defaultValue = input.value;
+        }
+        state.dirty = false;
+        status.textContent = "Saved";
+      } catch (e) {
+        status.className = "setting-status err";
+        status.textContent = `Not saved: ${e.message}`;
+      } finally {
+        state.saving = false;
+        controls.forEach((el) => { el.disabled = false; });
+        submit.disabled = reset.disabled = !state.dirty;
+        updateDirtyIndicators();
+      }
+    };
+    // Reset must restore the loaded value, not an empty browser default.
+    for (const input of controls) {
+      if (input.type === "checkbox") input.defaultChecked = input.checked;
+      else input.defaultValue = input.value;
+    }
+    parent.append(form);
+  }
+
+  function settingsGroup(parent, title, description) {
+    const group = document.createElement("details");
+    group.className = "settings-group";
+    const summary = document.createElement("summary");
+    summary.textContent = title;
+    const help = document.createElement("p");
+    help.className = "settings-help";
+    help.textContent = description;
+    group.append(summary, help);
+    parent.append(group);
+    return group;
+  }
+
+  function renderSettings(snap) {
+    settingForms.clear();
+    for (const id of ["shared-settings", "app-settings", "executable-settings", "global-settings"]) $(id).replaceChildren();
+    $("overview-server").textContent = snap.shared.server;
+    const shared = $("shared-settings");
+    const server = control("Server address", snap.shared.server);
+    settingForm(shared, [server], async ([value]) => {
+      const url = new URL(value);
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+        throw new Error("Use an HTTP or HTTPS server URL without credentials, query or fragment.");
+      }
+      const response = await post("/settings/set", { server: value });
+      const saved = await response.json();
+      $("overview-server").textContent = saved.shared.server;
+    });
+    settingForm(shared, [control("Opt out of usage data", snap.shared.usage_data_opt_out, "boolean")],
+      ([value]) => post("/settings/set", { usage_data_opt_out: value }));
+
+    function variables(parent, plugin, entries) {
+      if (!Object.keys(entries).length) {
+        const empty = document.createElement("p");
+        empty.className = "empty";
+        empty.textContent = "No stored variables.";
+        parent.append(empty);
+      }
+      for (const [name, value] of Object.entries(entries).sort(([a], [b]) => a.localeCompare(b))) {
+        settingForm(parent, [variableControl(name, value)],
+          ([edited]) => post("/settings/set_variable", { plugin, variable: name, value: edited }));
+      }
+    }
+    variables($("global-settings"), "", snap.global_variables);
+    const apps = $("app-settings");
+    if (!Object.keys(snap.plugin_variables).length) {
+      const empty = document.createElement("p");
+      empty.className = "empty";
+      empty.textContent = "No saved app settings.";
+      apps.append(empty);
+    }
+    for (const [plugin, entries] of Object.entries(snap.plugin_variables).sort(([a], [b]) => a.localeCompare(b))) {
+      variables(settingsGroup(apps, plugin, "Values are kept in their existing string-backed storage format."), plugin, entries);
+    }
+    const programs = $("executable-settings");
+    if (!Object.keys(snap.executables).length) {
+      const empty = document.createElement("p");
+      empty.className = "empty";
+      empty.textContent = "No registered executables.";
+      programs.append(empty);
+    }
+    for (const [name, list] of Object.entries(snap.executables).sort(([a], [b]) => a.localeCompare(b))) {
+      for (const exe of list) {
+        const program = settingsGroup(programs, `${name} ${exe.version || "(unversioned)"}`, "Arguments are a JSON array of strings, not a shell command.");
+        const path = control("Executable path", exe.path);
+        const args = control("Default arguments", JSON.stringify(exe.args || [], null, 2), "array");
+        settingForm(program, [path, args], async ([value, argumentsJSON]) => {
+          if (!value.trim()) throw new Error("Executable path is required.");
+          const parsed = JSON.parse(argumentsJSON);
+          if (!Array.isArray(parsed) || !parsed.every((arg) => typeof arg === "string")) {
+            throw new Error("Arguments must be a JSON array of strings.");
+          }
+          await post("/executable/set", { name, version: exe.version || "", path: value, args: parsed });
+        });
+      }
+    }
+    updateDirtyIndicators();
+  }
+
+  async function loadSettings() {
+    if (loadingSettings || [...settingForms].some((state) => state.saving)) return;
+    if ([...settingForms].some((state) => state.dirty) && !confirm("Discard unsaved settings changes and reload?")) return;
+    loadingSettings = true;
+    $("reload-settings").disabled = true;
+    $("settings-content").inert = true;
+    const status = $("settings-notice");
+    status.className = "settings-help";
+    status.textContent = "Loading settings...";
+    try {
+      const resp = await fetch("/settings/get", { cache: "no-store" });
+      if (!resp.ok) throw new Error(`${resp.status} ${await resp.text()}`);
+      const snap = await resp.json();
+      renderSettings(snap);
+      settingsLoaded = true;
+      settingsError = false;
+      status.textContent = `Settings for Client v${snap.version}.`;
+    } catch (e) {
+      status.className = "settings-help err";
+      status.textContent = `Could not load settings: ${e.message}`;
+      settingsError = true;
+      if (!settingsLoaded) $("overview-server").textContent = "Unavailable";
+    } finally {
+      loadingSettings = false;
+      $("reload-settings").disabled = false;
+      $("settings-content").inert = false;
+      updateSettingsToolbar();
+    }
+  }
+
+  $("reload-settings").onclick = loadSettings;
+  addEventListener("beforeunload", (event) => {
+    if ([...settingForms].some((state) => state.dirty || state.saving)) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  });
 
   function renderSoftware(sw) {
     const block = document.createElement("div");
@@ -207,20 +658,27 @@
   let clientDown = false;
   let refreshFailed = false;
 
+  function networkSummary(text, state, time = "") {
+    for (const prefix of ["network", "overview-network"]) {
+      $(`${prefix}-summary`).textContent = text;
+      const icon = $(`${prefix}-icon`);
+      icon.className = `status-icon ${state}`;
+      icon.textContent = state === "reachable" ? "✓" : state === "failed" ? "!" : "·";
+      $(`${prefix}-time`).textContent = time;
+    }
+  }
+
   async function refreshNetwork() {
     try {
       const resp = await fetch("/network/health", { cache: "no-store" });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       const results = data.results || [];
-      const summary = $("network-summary");
       const failures = results.filter((result) => result.status !== "reachable");
-      summary.textContent = !results.length ? "Checking network connectivity…"
+      const summary = !results.length ? "Checking network connectivity…"
         : data.issue || (failures.length ? `${failures.length} host check${failures.length === 1 ? "" : "s"} failed` : "All hosts reachable");
-      const icon = $("network-icon");
-      icon.className = `status-icon ${!results.length ? "" : failures.length ? "failed" : "reachable"}`;
-      icon.textContent = !results.length ? "·" : failures.length ? "!" : "✓";
-      $("network-time").textContent = results.length ? `Checked ${new Date(data.checkedAt).toLocaleString()}` : "";
+      networkSummary(summary, !results.length ? "" : failures.length ? "failed" : "reachable",
+        results.length ? `Checked ${new Date(data.checkedAt).toLocaleString()}` : "");
       $("network-chips").replaceChildren(...results.map((result) => {
         const chip = document.createElement("li");
         chip.className = "network-chip";
@@ -255,10 +713,7 @@
         return li;
       }));
     } catch (e) {
-      $("network-icon").className = "status-icon failed";
-      $("network-icon").textContent = "!";
-      $("network-summary").textContent = `Network status unavailable: ${e.message}`;
-      $("network-time").textContent = "";
+      networkSummary(`Network status unavailable: ${e.message}`, "failed");
       $("network-chips").replaceChildren();
       $("network-failures").replaceChildren();
       $("network-list").replaceChildren();
@@ -276,6 +731,11 @@
       notice(clientDown ? "Client is not running." : `Refresh failed: ${e.message}`, true);
       refreshFailed = true;
       $("client-actions").hidden = true;
+      $("overview-client-state").textContent = "Unavailable";
+      $("overview-client-state").className = "status-pill failed";
+      $("overview-software-count").textContent = "Connections unavailable";
+      $("overview-softwares").replaceChildren();
+      $("connected-count").textContent = "";
       $("sw-heading").textContent = "Connected software";
       $("softwares").replaceChildren();
       shown = null;
@@ -284,10 +744,26 @@
     if (clientDown) return location.reload();
     if (refreshFailed) notice("");
     $("client-actions").hidden = false;
+    $("overview-client-state").textContent = "Running";
+    $("overview-client-state").className = "status-pill reachable";
     const softwares = (data.softwares || []).sort((a, b) => a.appID - b.appID);
     const json = JSON.stringify(softwares);
     if (json === shown) return;
     shown = json;
+    $("connected-count").textContent = String(softwares.length);
+    $("overview-software-count").textContent = softwares.length
+      ? `${softwares.length} connected app${softwares.length === 1 ? "" : "s"}` : "No apps connected";
+    $("overview-softwares").replaceChildren(...softwares.slice(0, 3).map((sw) => {
+      const item = document.createElement("li");
+      item.textContent = [sw.name || "Unknown", sw.version, sw.projectName].filter(Boolean).join(" - ");
+      return item;
+    }));
+    if (softwares.length > 3) {
+      const more = document.createElement("li");
+      more.textContent = `And ${softwares.length - 3} more`;
+      $("overview-softwares").append(more);
+    }
+    $("overview-softwares").hidden = !softwares.length;
     $("sw-heading").textContent = `Connected software (${softwares.length})`;
     $("softwares").replaceChildren(...softwares.map(renderSoftware));
     if (!softwares.length) {
@@ -299,10 +775,18 @@
   }
 
   $("quit").onclick = async () => {
+    if ([...settingForms].some((state) => state.saving)) {
+      notice("Wait for settings to finish saving before quitting.", true);
+      return;
+    }
+    if ([...settingForms].some((state) => state.dirty) && !confirm("Quit the Client and discard unsaved settings changes?")) return;
     try {
       await post("/shutdown");
+      settingForms.clear();
       $("client-actions").hidden = true;
       notice("Client is shutting down.");
+      $("overview-client-state").textContent = "Shutting down";
+      $("overview-client-state").className = "status-pill";
       document.querySelectorAll("button").forEach((b) => { b.disabled = true; });
     } catch (e) {
       notice(`Quit failed: ${e.message}`, true);
@@ -323,6 +807,10 @@
   }, 1000);
 
   fields($("client"), CLIENT);
+  $("overview-version").textContent = CLIENT.version;
+  $("overview-port").textContent = CLIENT.port;
+  selectPanel(location.hash.slice(1));
+  loadSettings();
   refresh();
   refreshNetwork();
   setInterval(() => {

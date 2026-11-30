@@ -21,6 +21,8 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/blenderkit/blenderkit/client/internal/settings"
 )
@@ -29,6 +31,15 @@ import (
 // the single source of truth for settings; plugins must sync from it. Initialized
 // in main() before the HTTP server starts.
 var SettingsStore *settings.Store
+
+// getServer reads the immutable shared settings snapshot so live changes do not
+// require mutating the startup flag while other goroutines are using it.
+func getServer() string {
+	if SettingsStore != nil {
+		return strings.TrimRight(SettingsStore.Snapshot().Shared.Server, "/")
+	}
+	return strings.TrimRight(*Server, "/")
+}
 
 // SetSettingsData is the body of a /settings/set request. Only fields that are
 // present (non-nil) are changed, so a plugin can patch a single setting without
@@ -87,17 +98,22 @@ func setSettingsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	defer r.Body.Close()
 
-	shared := SettingsStore.Snapshot().Shared
 	if data.Server != nil {
-		shared.Server = *data.Server
-	}
-	if data.UsageDataOptOut != nil {
-		shared.UsageDataOptOut = *data.UsageDataOptOut
+		server := strings.TrimRight(strings.TrimSpace(*data.Server), "/")
+		parsed, err := url.Parse(server)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+			parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			http.Error(w, "Server must be an HTTP(S) base URL without credentials, query or fragment", http.StatusBadRequest)
+			return
+		}
+		data.Server = &server
 	}
 
-	snap, err := SettingsStore.SetShared(shared)
+	snap, err := SettingsStore.PatchShared(data.Server, data.UsageDataOptOut)
 	if err != nil {
 		BKLog.Printf("%v Failed to persist settings: %v", EmoWarning, err)
+		http.Error(w, "Settings were not saved. Check the Client logs for details.", http.StatusInternalServerError)
+		return
 	}
 	writeSnapshot(w, snap)
 }
@@ -126,6 +142,8 @@ func setVariableHandler(w http.ResponseWriter, r *http.Request) {
 	snap, err := SettingsStore.SetVariable(data.Plugin, data.Variable, data.Value)
 	if err != nil {
 		BKLog.Printf("%v Failed to persist settings: %v", EmoWarning, err)
+		http.Error(w, "Settings were not saved. Check the Client logs for details.", http.StatusInternalServerError)
+		return
 	}
 	writeSnapshot(w, snap)
 }
@@ -229,6 +247,8 @@ func setExecutableHandler(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		BKLog.Printf("%v Failed to persist settings: %v", EmoWarning, err)
+		http.Error(w, "Settings were not saved. Check the Client logs for details.", http.StatusInternalServerError)
+		return
 	}
 	writeSnapshot(w, snap)
 }

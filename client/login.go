@@ -63,7 +63,7 @@ func consumerExchangeHandler(w http.ResponseWriter, r *http.Request) {
 	queryParams := r.URL.Query()
 	authCode := queryParams.Get("code")
 	state := queryParams.Get("state")
-	redirectURL := *Server + "/oauth-landing/"
+	redirectURL := getServer() + "/oauth-landing/"
 	if authCode == "" {
 		http.Error(w, "Authorization Failed. OAuth2 authorization code was not provided.", http.StatusBadRequest)
 		return
@@ -149,7 +149,7 @@ func GetTokens(authCode string, refreshToken string, verificationData OAuth2Veri
 	data.Set("scopes", "read write")
 	data.Set("redirect_uri", fmt.Sprintf("http://localhost:%s/consumer/exchange/", *Port)) // /vX.Y/ prefix not used as server does not support regex for redirect paths
 
-	url := fmt.Sprintf("%s/o/token/", *Server)
+	url := fmt.Sprintf("%s/o/token/", getServer())
 	req, err := http.NewRequest("POST", url, strings.NewReader(data.Encode()))
 	if err != nil {
 		errMsg := fmt.Sprintf("Request initialization error: %v", err)
@@ -334,7 +334,7 @@ func RevokeOAuth2Token(data RefreshTokenData, tokenType string, ch chan error, w
 		return
 	}
 
-	req, err := http.NewRequest("POST", fmt.Sprintf("%s/o/revoke_token/", *Server), strings.NewReader(rData.Encode()))
+	req, err := http.NewRequest("POST", fmt.Sprintf("%s/o/revoke_token/", getServer()), strings.NewReader(rData.Encode()))
 	if err != nil {
 		ch <- fmt.Errorf("'%v: %w'", tokenType, err)
 		return

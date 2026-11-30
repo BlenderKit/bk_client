@@ -32,9 +32,8 @@ import (
 // quits from its menu. It is expected to be called on the main goroutine while
 // the HTTP server runs in a separate goroutine.
 //
-// serverURL is the Blendkit website the tray links to; listenAddr is the local
-// address the Client is serving on (shown for reference).
-func runTray(serverURL, listenAddr string) {
+// listenAddr is the local address the Client serves on (shown for reference).
+func runTray(listenAddr string) {
 	onReady := func() {
 		systray.SetIcon(trayIcon)
 		systray.SetTooltip(fmt.Sprintf("Blendkit-Client v%s — %s", ClientVersion, listenAddr))
@@ -48,7 +47,7 @@ func runTray(serverURL, listenAddr string) {
 
 		systray.AddSeparator()
 		mOpenWeb := systray.AddMenuItem("Open Blendkit.com", "Open the Blendkit website in your browser")
-		mOpenStatus := systray.AddMenuItem("Open Client Status", "Open the Client's status page with connected software in your browser")
+		mOpenStatus := systray.AddMenuItem("Open Client Status", "Open Client status, settings and connected software in your browser")
 		mOpenDev := systray.AddMenuItem("Open Dev Dashboard", "Open the Client's developer dashboard in your browser")
 		// The dev dashboard is only served when BLENDKIT_DEBUG=1; hide the
 		// menu entry otherwise so it can't link to a 404.
@@ -80,7 +79,7 @@ func runTray(serverURL, listenAddr string) {
 				case <-mNetwork.ClickedCh:
 					openInBrowser(statusURL)
 				case <-mOpenWeb.ClickedCh:
-					openInBrowser(serverURL)
+					openInBrowser(getServer())
 				case <-mOpenStatus.ClickedCh:
 					openInBrowser(statusURL)
 				case <-mOpenDev.ClickedCh:

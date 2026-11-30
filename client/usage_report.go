@@ -48,7 +48,7 @@ func ReportUsages(data ReportUsagesData) {
 	taskUUID := uuid.New().String()
 	AddTaskCh <- NewTask(data, data.AppID, taskUUID, "report_usages")
 
-	url := *Server + "/api/v1/scene_save_reports/"
+	url := getServer() + "/api/v1/scene_save_reports/"
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewBuffer(data.Report))
 	if err != nil {
 		TaskErrorCh <- &TaskError{AppID: data.AppID, TaskID: taskUUID, Error: fmt.Errorf("usage report - making request: %w", err)}
