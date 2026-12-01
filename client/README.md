@@ -4,6 +4,45 @@ This is a Client for Blendkit (previously daemon).
 It's a local server that listens for requests from Blendkit add-ons and processes them.
 Written in Go.
 
+## Editing stored settings
+
+Choose **Open Client Status** from the system tray menu. **Overview** shows
+the running Client's version, server, connectivity summary and connected apps.
+Use the sidebar to open a focused panel:
+
+- **Connected apps**: live connections and disconnect actions.
+- **Network**: host checks and connection diagnostics.
+- **Client settings**: shared server and usage-data settings.
+- **App settings**: saved preferences, including apps that are offline.
+- **Executables**: registered paths and default arguments.
+- **Advanced**: full Client information and global variables.
+
+On narrow screens the sidebar becomes a horizontally scrollable tab bar.
+Arrow keys and Home/End navigate the tabs. Panel URLs can be bookmarked
+(for example, `/#app-settings`). Switching panels preserves unsaved edits;
+sidebar badges show which panels have changes.
+
+Each setting has its own **Save** and **Reset** buttons. **Reload settings**
+fetches changes made by apps and asks before discarding unsaved edits. Saved
+changes persist across Client restarts and are included in connected apps'
+next settings sync. Failed disk writes are reported as errors and do not
+publish a new settings revision.
+
+App/global variables retain their existing string storage format. Recognizable
+JSON booleans use checkboxes; JSON numbers, arrays, objects and null are validated
+without changing their outer type or reserializing their contents. Other values
+remain plain text. The Client has no app-specific schema, so it cannot validate
+enum choices, numeric ranges or nested JSON field types. Executable names and
+versions remain fixed; arguments must be a JSON array of strings.
+
+Server changes apply immediately to new Client API requests and are broadcast
+on every app report. Compatible add-ons update their API and browser URLs on
+their next settings sync. Trailing slashes are normalized; requests already in
+flight keep their existing destination. The saved server also applies after a
+Client restart. Scheduled network checks use the current server.
+Startup/network options (proxy, TLS, port and auto-shutdown) are not part of
+this editor.
+
 ## Network connectivity status
 
 The Client status page shows background checks of the configured API server,

@@ -2,7 +2,7 @@
 
 > Generated from `internal/apispec` by `cmd/apidocgen`. Do not edit by hand.
 
-**Client version:** `1.13.13`
+**Client version:** `1.13.14`
 
 The Client is a local HTTP server (default port **62485**) that bridges Blendkit DCC add-ons (Blender, Godot, and embedders such as Maya and Rhino) with the Blendkit web service.
 
@@ -210,7 +210,7 @@ Returns the current settings snapshot (shared settings, global and per-plugin va
 
 #### `POST /settings/set`
 
-Applies a change to the shared settings (only the fields present in the body are modified), bumps the revision and returns the new snapshot. The change is broadcast to every connected plugin on their next /report poll.
+Applies a change to the shared settings (only the fields present in the body are modified), persists a new revision and returns the new snapshot. The change is broadcast to every connected plugin on their next /report poll. Server addresses must be HTTP(S) base URLs without credentials, query or fragment; trailing slashes are removed. New Client API requests use the saved server immediately, including after a restart. Invalid addresses return 400; persistence failures return 500 without publishing the change.
 
 - **Handler:** `setSettingsHandler`
 - **Versioned alias:** `/vX.Y/settings/set`

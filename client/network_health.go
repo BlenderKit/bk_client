@@ -164,7 +164,7 @@ func (m *networkMonitor) run(client *http.Client, server string) {
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
 	for range ticker.C {
-		m.check(client, targets)
+		m.check(client, networkTargets(getServer()))
 	}
 }
 

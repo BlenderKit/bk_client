@@ -280,13 +280,28 @@ func (s *Store) Snapshot() Snapshot {
 //
 // Returns:
 //
-//	The new published Snapshot and an error if persisting failed. Even on a
-//	save error the in-memory state is updated and returned.
+//	The published Snapshot and an error if persisting failed. A failed save
+//	leaves the previously published state unchanged.
 func (s *Store) SetShared(shared Shared) (Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	vs := s.current()
 	vs.Shared = shared
+	return s.commitLocked()
+}
+
+// PatchShared changes only non-nil fields under the mutation lock, so concurrent
+// patches cannot overwrite one another's changes to unrelated shared fields.
+func (s *Store) PatchShared(server *string, usageDataOptOut *bool) (Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	vs := s.current()
+	if server != nil {
+		vs.Shared.Server = *server
+	}
+	if usageDataOptOut != nil {
+		vs.Shared.UsageDataOptOut = *usageDataOptOut
+	}
 	return s.commitLocked()
 }
 
@@ -489,16 +504,26 @@ func (s *Store) DeleteVariable(plugin, variable string) (Snapshot, error) {
 	return s.commitLocked()
 }
 
-// commitLocked bumps revision + timestamp, publishes a fresh Snapshot and saves
-// to disk. The caller must hold s.mu.
+// commitLocked saves the new revision before publishing it. Failed writes restore
+// the previous state so a retry cannot be mistaken for an already-saved no-op.
+// The caller must hold s.mu.
 func (s *Store) commitLocked() (Snapshot, error) {
 	vs := s.current()
 	vs.Revision++
 	vs.UpdatedAt = time.Now().UTC()
-	s.publish()
 	if err := s.save(); err != nil {
-		return *s.cur.Load(), err
+		before := s.cur.Load()
+		s.data.Versions[s.version] = &versionSettings{
+			Revision:        before.Revision,
+			UpdatedAt:       before.UpdatedAt,
+			Shared:          before.Shared,
+			GlobalVariables: cloneStringMap(before.GlobalVariables),
+			PluginVariables: clonePluginMap(before.PluginVariables),
+			Executables:     cloneExecutableMap(before.Executables),
+		}
+		return *before, err
 	}
+	s.publish()
 	return *s.cur.Load(), nil
 }
 

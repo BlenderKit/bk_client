@@ -54,7 +54,7 @@ func forwardEvent(data ReportEventData) {
 		return
 	}
 
-	url := *Server + "/api/v1/telemetry/events/"
+	url := getServer() + "/api/v1/telemetry/events/"
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewBuffer(body))
 	if err != nil {
 		BKLog.Printf("Telemetry event %q: cannot create request: %v", data.Event, err)

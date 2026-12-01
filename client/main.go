@@ -330,7 +330,6 @@ func main() {
 	}
 
 	CreateHTTPClients(*proxy_address, *proxy_which, *ssl_context, *trusted_ca_certs)
-	go clientNetworkHealth.run(ClientAPI, *Server)
 
 	// Initialize the Client-owned settings store. The Client is the source of
 	// truth for settings shared with plugins; settings are scoped to this Client
@@ -344,6 +343,7 @@ func main() {
 		SettingsStore = store
 		BKLog.Printf("%s Settings store ready (v%s, rev %d): %s", EmoOK, ClientVersion, store.Snapshot().Revision, settingsPath)
 	}
+	go clientNetworkHealth.run(ClientAPI, getServer())
 
 	// Standalone Clients are persistent, so the inactivity auto-shutdown (used
 	// when an add-on spawns the Client) is skipped.
@@ -522,7 +522,7 @@ func main() {
 	// so the running Client is always visible and quittable.
 	// The HTTP server runs in a background goroutine and the tray loop owns the main goroutine.
 	go StartClient(mux)
-	runTray(*Server, fmt.Sprintf("localhost:%s", *Port))
+	runTray(fmt.Sprintf("localhost:%s", *Port))
 }
 
 // Start Client server on localhost, if this address cannot be used then it falls back to IPv4 127.0.0.1.
@@ -1589,7 +1589,7 @@ func DownloadPrxc(t *Task, wg *sync.WaitGroup) {
 // we check for status, so all output is sent to add-on via report,
 // so it can show message to user
 func CheckHealth(data MinimalTaskData) {
-	url := *Server
+	url := getServer()
 	taskUUID := uuid.New().String()
 	task := NewTask(nil, data.AppID, taskUUID, "health_check")
 	AddTaskCh <- task
@@ -1600,7 +1600,7 @@ func CheckHealth(data MinimalTaskData) {
 	if err != nil {
 		err = fmt.Errorf("health check request failed: %w", err)
 		TaskErrorCh <- &TaskError{AppID: data.AppID, TaskID: taskUUID, Error: err, MessageDetailed: err.Error()}
-		EnqueueConnectionErrorMessage(data.AppID, fmt.Sprintf("Cannot connect to %s. Check internet/proxy/SSL settings.", *Server), err.Error())
+		EnqueueConnectionErrorMessage(data.AppID, fmt.Sprintf("Cannot connect to %s. Check internet/proxy/SSL settings.", url), err.Error())
 		return
 	}
 	defer resp.Body.Close()
@@ -1609,7 +1609,7 @@ func CheckHealth(data MinimalTaskData) {
 		_, respString, _ := ParseFailedHTTPResponse(resp)
 		err := fmt.Errorf("health: %s (%s)", respString, resp.Status)
 		TaskErrorCh <- &TaskError{AppID: data.AppID, TaskID: taskUUID, Error: err, MessageDetailed: err.Error()}
-		EnqueueConnectionErrorMessage(data.AppID, fmt.Sprintf("Cannot reach %s right now. (%d)", *Server, resp.StatusCode), err.Error())
+		EnqueueConnectionErrorMessage(data.AppID, fmt.Sprintf("Cannot reach %s right now. (%d)", url, resp.StatusCode), err.Error())
 		return
 	}
 
@@ -1619,7 +1619,7 @@ func CheckHealth(data MinimalTaskData) {
 // Fetch categories from the server: https://www.blendkit.com/api/v1/categories/
 // API documentation: https://www.blendkit.com/api/v1/docs/#operation/categories_list
 func FetchCategories(data MinimalTaskData) {
-	url := *Server + "/api/v1/categories"
+	url := getServer() + "/api/v1/categories"
 	taskUUID := uuid.New().String()
 	task := NewTask(nil, data.AppID, taskUUID, "categories_update")
 	AddTaskCh <- task
@@ -1669,7 +1669,7 @@ func FetchCategories(data MinimalTaskData) {
 // Fetch disclaimer from the server: https://www.blendkit.com/api/v1/disclaimer/active/.
 // API documentation:  https://www.blendkit.com/api/v1/docs/#operation/disclaimer_active_list
 func FetchDisclaimer(data MinimalTaskData) {
-	url := *Server + "/api/v1/disclaimer/active/"
+	url := getServer() + "/api/v1/disclaimer/active/"
 	taskUUID := uuid.New().String()
 	task := NewTask(nil, data.AppID, taskUUID, "disclaimer")
 	AddTaskCh <- task
@@ -1716,7 +1716,7 @@ func FetchDisclaimer(data MinimalTaskData) {
 // Fetch unread notifications from the server: https://www.blendkit.com/api/v1/notifications/unread/.
 // API documentation: https://www.blendkit.com/api/v1/docs/#operation/notifications_unread_list
 func FetchUnreadNotifications(data MinimalTaskData) {
-	url := *Server + "/api/v1/notifications/unread/"
+	url := getServer() + "/api/v1/notifications/unread/"
 	taskUUID := uuid.New().String()
 	task := NewTask(nil, data.AppID, taskUUID, "notifications")
 	AddTaskCh <- task
@@ -1848,7 +1848,7 @@ func DownloadGravatarImageHandler(w http.ResponseWriter, r *http.Request) {
 func DownloadGravatarImage(data FetchGravatarData) {
 	var url string
 	if data.Avatar128 != "" {
-		url = *Server + data.Avatar128
+		url = getServer() + data.Avatar128
 	} else {
 		url = fmt.Sprintf("https://www.gravatar.com/avatar/%v?d=404", data.GravatarHash)
 	}
@@ -1940,7 +1940,7 @@ func GetUserProfileHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func GetUserProfile(data MinimalTaskData) {
-	url := *Server + "/api/v1/me/"
+	url := getServer() + "/api/v1/me/"
 	taskUUID := uuid.New().String()
 	AddTaskCh <- NewTask(data, data.AppID, taskUUID, "profiles/get_user_profile")
 
@@ -2003,7 +2003,7 @@ func GetRatingHandler(w http.ResponseWriter, r *http.Request) {
 
 // GetRating fetches the rating of a single asset.
 func GetRating(data GetRatingData) {
-	url := fmt.Sprintf("%s/api/v1/assets/%s/rating/", *Server, data.AssetID)
+	url := fmt.Sprintf("%s/api/v1/assets/%s/rating/", getServer(), data.AssetID)
 	taskUUID := uuid.New().String()
 	AddTaskCh <- NewTask(data, data.AppID, taskUUID, "ratings/get_rating")
 
@@ -2080,7 +2080,7 @@ func GetRatings(searchResults SearchResults, data SearchTaskData) {
 		}
 		return
 	}
-	url := fmt.Sprintf("%s/api/v1/ratings/%s", *Server, query)
+	url := fmt.Sprintf("%s/api/v1/ratings/%s", getServer(), query)
 	err := FetchRatings(url, data)
 	if err != nil {
 		TaskErrorCh <- &TaskError{AppID: data.AppID, TaskID: taskUUID, Error: err}
@@ -2179,7 +2179,7 @@ func SendRatingHandler(w http.ResponseWriter, r *http.Request) {
 // SendRating is a function for sending the user's rating of the asset.
 // API documentation: https://www.blendkit.com/api/v1/docs/#operation/assets_rating_update
 func SendRating(data SendRatingData) {
-	url := fmt.Sprintf("%s/api/v1/assets/%s/rating/%s/", *Server, data.AssetID, data.RatingType)
+	url := fmt.Sprintf("%s/api/v1/assets/%s/rating/%s/", getServer(), data.AssetID, data.RatingType)
 	taskUUID := uuid.New().String()
 	AddTaskCh <- NewTask(data, data.AppID, taskUUID, "ratings/send_rating")
 
@@ -2286,7 +2286,7 @@ func GetNotUsedReasonsHandler(w http.ResponseWriter, r *http.Request) {
 // GetNotUsedReasons fetches the shared "didn't use it" reason choices.
 // The set is admin-managed on the server and identical for all users.
 func GetNotUsedReasons(data MinimalTaskData) {
-	url := fmt.Sprintf("%s/api/v1/enums/not-used-reasons/", *Server)
+	url := fmt.Sprintf("%s/api/v1/enums/not-used-reasons/", getServer())
 	taskUUID := uuid.New().String()
 	AddTaskCh <- NewTask(data, data.AppID, taskUUID, "ratings/get_not_used_reasons")
 
@@ -2349,7 +2349,7 @@ func GetDidntUseHandler(w http.ResponseWriter, r *http.Request) {
 
 // GetDidntUse fetches the user's "I didn't use this asset" flag for one asset.
 func GetDidntUse(data GetDidntUseData) {
-	url := fmt.Sprintf("%s/api/v1/assets/%s/didnt-use", *Server, data.AssetID)
+	url := fmt.Sprintf("%s/api/v1/assets/%s/didnt-use", getServer(), data.AssetID)
 	taskUUID := uuid.New().String()
 	AddTaskCh <- NewTask(data, data.AppID, taskUUID, "ratings/get_didnt_use")
 
@@ -2418,7 +2418,7 @@ func SendDidntUseHandler(w http.ResponseWriter, r *http.Request) {
 // "I didn't use this asset" flag. The server refuses to set it while the
 // user's quality/working-hours rating stands (409, rating wins).
 func SendDidntUse(data SendDidntUseData) {
-	url := fmt.Sprintf("%s/api/v1/assets/%s/didnt-use", *Server, data.AssetID)
+	url := fmt.Sprintf("%s/api/v1/assets/%s/didnt-use", getServer(), data.AssetID)
 	taskUUID := uuid.New().String()
 	AddTaskCh <- NewTask(data, data.AppID, taskUUID, "ratings/send_didnt_use")
 
@@ -2516,7 +2516,7 @@ func GetBookmarksHandler(w http.ResponseWriter, r *http.Request) {
 
 // GetBookmarks is a function for fetching the user's bookmarks.
 func GetBookmarks(data MinimalTaskData) {
-	url := fmt.Sprintf("%s/api/v1/search/?query=bookmarks_rating:1", *Server)
+	url := fmt.Sprintf("%s/api/v1/search/?query=bookmarks_rating:1", getServer())
 	taskUUID := uuid.New().String()
 	AddTaskCh <- NewTask(data, data.AppID, taskUUID, "ratings/get_bookmarks")
 
@@ -2582,7 +2582,7 @@ func GetCommentsHandler(w http.ResponseWriter, r *http.Request) {
 //
 // API documentation: https://www.blendkit.com/api/v1/docs/#operation/comments_read
 func GetComments(data GetCommentsData) {
-	url := fmt.Sprintf("%s/api/v1/comments/assets-uuidasset/%s/", *Server, data.AssetID)
+	url := fmt.Sprintf("%s/api/v1/comments/assets-uuidasset/%s/", getServer(), data.AssetID)
 	taskUUID := uuid.New().String()
 	AddTaskCh <- NewTask(data, data.AppID, taskUUID, "comments/get_comments")
 
@@ -2653,8 +2653,9 @@ func CreateCommentHandler(w http.ResponseWriter, r *http.Request) {
 //
 // API docs POST: https://www.blendkit.com/api/v1/docs/#operation/comments_comment_create
 func CreateComment(data CreateCommentData) {
-	get_url := fmt.Sprintf("%s/api/v1/comments/asset-comment/%s/", *Server, data.AssetID)
-	post_url := fmt.Sprintf("%s/api/v1/comments/comment/", *Server)
+	server := getServer()
+	get_url := fmt.Sprintf("%s/api/v1/comments/asset-comment/%s/", server, data.AssetID)
+	post_url := fmt.Sprintf("%s/api/v1/comments/comment/", server)
 	taskUUID := uuid.New().String()
 	AddTaskCh <- NewTask(data, data.AppID, taskUUID, "comments/create_comment")
 
@@ -2788,7 +2789,7 @@ func FeedbackCommentHandler(w http.ResponseWriter, r *http.Request) {
 //
 // API docs: https://www.blendkit.com/api/v1/docs/#operation/comments_feedback_create
 func FeedbackComment(data FeedbackCommentTaskData) {
-	url := fmt.Sprintf("%s/api/v1/comments/feedback/", *Server)
+	url := fmt.Sprintf("%s/api/v1/comments/feedback/", getServer())
 	taskUUID := uuid.New().String()
 	AddTaskCh <- NewTask(data, data.AppID, taskUUID, "comments/feedback_comment")
 
@@ -2872,7 +2873,7 @@ func MarkCommentPrivateHandler(w http.ResponseWriter, r *http.Request) {
 //
 // API docs: # https://www.blendkit.com/api/v1/docs/#operation/comments_is_private_create
 func MarkCommentPrivate(data MarkCommentPrivateTaskData) {
-	url := fmt.Sprintf("%s/api/v1/comments/is_private/%d/", *Server, data.CommentID)
+	url := fmt.Sprintf("%s/api/v1/comments/is_private/%d/", getServer(), data.CommentID)
 	taskUUID := uuid.New().String()
 	AddTaskCh <- NewTask(data, data.AppID, taskUUID, "comments/mark_comment_private")
 
@@ -2952,7 +2953,7 @@ func MarkNotificationReadHandler(w http.ResponseWriter, r *http.Request) {
 //
 // API docs: https://www.blendkit.com/api/v1/docs/#operation/notifications_mark-as-read_read
 func MarkNotificationRead(data MarkNotificationReadTaskData) {
-	url := fmt.Sprintf("%s/api/v1/notifications/mark-as-read/%d/", *Server, data.Notification)
+	url := fmt.Sprintf("%s/api/v1/notifications/mark-as-read/%d/", getServer(), data.Notification)
 	taskUUID := uuid.New().String()
 	AddTaskCh <- NewTask(data, data.AppID, taskUUID, "notifications/mark_notification_read")
 
@@ -3194,7 +3195,7 @@ func UploadAssetData(files []UploadFile, data AssetUploadRequestData, metadataRe
 		return nil, err
 	}
 
-	url := fmt.Sprintf("%s/api/v1/assets/%s/", *Server, metadataResp.ID)
+	url := fmt.Sprintf("%s/api/v1/assets/%s/", getServer(), metadataResp.ID)
 	req, err := http.NewRequest("PATCH", url, bytes.NewBuffer(confirm_data_json))
 	if err != nil {
 		return nil, err
@@ -3232,7 +3233,7 @@ func get_S3_upload_JSON(file UploadFile, data MinimalTaskData, assetID string) (
 		return resp_JSON, err
 	}
 
-	url := fmt.Sprintf("%s/api/v1/uploads/", *Server)
+	url := fmt.Sprintf("%s/api/v1/uploads/", getServer())
 	req, err := http.NewRequest("POST", url, bytes.NewBuffer(upload_info_json))
 	if err != nil {
 		return resp_JSON, err
@@ -3511,7 +3512,7 @@ func PackBlendFile(data AssetUploadRequestData, metadata AssetsCreateResponse, i
 // CreateMetadata creates metadata on the server, so it can be saved inside the current file.
 // API docs: https://www.blendkit.com/api/v1/docs/#tag/assets/operation/assets_create
 func CreateMetadata(data AssetUploadRequestData) (*AssetsCreateResponse, json.RawMessage, error) {
-	url := fmt.Sprintf("%s/api/v1/assets/", *Server)
+	url := fmt.Sprintf("%s/api/v1/assets/", getServer())
 	headers := getHeaders(data.Preferences.APIKey, *SystemID, data.UploadData.AddonVersion, data.UploadData.PlatformVersion, data.AppID)
 
 	parameters, ok := data.UploadData.Parameters.(map[string]interface{})
@@ -3557,7 +3558,7 @@ func CreateMetadata(data AssetUploadRequestData) (*AssetsCreateResponse, json.Ra
 // UploadMetadata uploads metadata to the server, so it can be saved inside the current file.
 // API docs: https://www.blendkit.com/api/v1/docs/#tag/assets/operation/assets_update
 func UpdateMetadata(data AssetUploadRequestData) (*AssetsCreateResponse, json.RawMessage, error) {
-	url := fmt.Sprintf("%s/api/v1/assets/%s/", *Server, data.ExportData.ID)
+	url := fmt.Sprintf("%s/api/v1/assets/%s/", getServer(), data.ExportData.ID)
 	headers := getHeaders(data.Preferences.APIKey, *SystemID, data.UploadData.AddonVersion, data.UploadData.PlatformVersion, data.AppID)
 
 	parameters, ok := data.UploadData.Parameters.(map[string]interface{})
@@ -3974,7 +3975,7 @@ func bkclientjsGetAsset(appID int, apiKey, assetBaseID, assetID, resolution stri
 // Get data for single Asset instance by assetBaseID via Search on the API - as advised by Petr.
 // https://devel.blendkit.com/api/v1/docs/#tag/search
 func GetAssetInstance(assetBaseID, apiKey string) (Asset, error) {
-	url := fmt.Sprintf("%s/api/v1/search/?query=asset_base_id:%s", *Server, assetBaseID)
+	url := fmt.Sprintf("%s/api/v1/search/?query=asset_base_id:%s", getServer(), assetBaseID)
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return Asset{}, err
