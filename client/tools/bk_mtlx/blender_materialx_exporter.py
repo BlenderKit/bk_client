@@ -1130,9 +1130,9 @@ class MaterialXBuilder:
             value,
         )
 
-    def add_output(self, name: str, output_type: str, nodename: str):
+    def add_output(self, name: str, output_type: str, nodename: str, source_output: str = "out"):
         """Add output with type validation."""
-        self.library_builder.add_output(name, output_type, nodename)
+        self.library_builder.add_output(name, output_type, nodename, source_output)
 
     def set_material_surface(self, surface_node_name: str):
         """Set material surface with enhanced validation."""
@@ -1295,7 +1295,7 @@ class NodeMapper:
         node,
         builder: MaterialXBuilder,
         input_nodes: dict,  # noqa: ARG004
-        input_nodes_by_index: dict | None = None,  # noqa: ARG004
+        input_nodes_by_index: dict | None = None,
         blender_node=None,  # noqa: ARG004
         constant_manager=None,  # noqa: ARG004
         exported_nodes=None,
@@ -1358,18 +1358,22 @@ class NodeMapper:
                     continue
 
                 if is_connected:
-                    # Connected input - add to nodegraph output and connect.
-                    # If a float surface input is fed by a non-float source (e.g. a color3
-                    # image used as a roughness map), insert an 'extract' node to pull a
-                    # single channel (index 0 = red) so the output type matches.
-                    src_node = builder.nodes.get(value_or_node)
-                    source_type = src_node.getType() if src_node is not None else None
-                    if param_type == "float" and source_type is not None and source_type != "float":
+                    source_name = value_or_node
+                    source_output = "out"
+                    src_node = builder.nodes.get(source_name)
+                    source_type = src_node.getType() if src_node is not None else ""
+                    source = _linked_source(builder, input_nodes_by_index, _socket_index(node, blender_input))
+                    if source is not None:
+                        source_name, source_output, source_type = source
+
+                    # A channel selected on a multi-output node already has its own type.
+                    # Keep the existing first-channel extraction for a colour feeding a float.
+                    if param_type == "float" and source_type and source_type != "float":
                         extract_name = builder.add_node("extract", f"extract_{mtlx_param}_{node_name}", "float")
-                        builder.add_connection(value_or_node, "out", extract_name, "in")
+                        builder.add_connection(source_name, source_output, extract_name, "in")
                         builder.add_output(mtlx_param, param_type, extract_name)
                     else:
-                        builder.add_output(mtlx_param, param_type, value_or_node)
+                        builder.add_output(mtlx_param, param_type, source_name, source_output)
                     builder.add_surface_shader_input(
                         node_name,
                         mtlx_param,
