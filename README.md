@@ -93,6 +93,15 @@ go generate ./...                   # regenerate docs/openapi.json and docs/API.
 go build .                          # build a Client for the current platform
 ```
 
+### CI workflow approvals
+
+The PR version-bump workflow pushes with `GITHUB_TOKEN`. GitHub places the
+resulting pull-request workflow runs in an approval-required state; a maintainer
+must select **Approve workflows to run** in the PR. Push-triggered workflows do
+not run for these bot pushes. Check the Actions tab for pending approvals rather
+than treating a single successful check as proof that all CI ran.
+See [GitHub's workflow-triggering documentation](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).
+
 ### Performance checks
 
 Pull requests compare their base and head commits on the same CI runner with

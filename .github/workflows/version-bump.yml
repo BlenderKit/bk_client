@@ -17,9 +17,9 @@ name: PR version bump
 # them (go generate) and commits them with VERSION, keeping the api-docs drift
 # check green.
 #
-# The bump commit is pushed with the default GITHUB_TOKEN, which by design does
-# NOT re-trigger workflows, so there is no infinite loop. Fork PRs are skipped
-# because the token cannot push to a fork's branch.
+# The bump commit is pushed with the default GITHUB_TOKEN. Its pull_request
+# workflows require maintainer approval; push workflows are not triggered.
+# Fork PRs are skipped because the token cannot push to a fork's branch.
 
 on:
   pull_request:
@@ -54,8 +54,8 @@ jobs:
           set -euo pipefail
 
           # Cycle guard: if the PR head is already a bump commit, stop. The bump
-          # push uses GITHUB_TOKEN (which does not re-trigger workflows), so this
-          # is belt-and-suspenders in case the repo ever switches to a PAT.
+          # push uses GITHUB_TOKEN (which requires approval for PR workflows),
+          # but an approved run or a future PAT must not cause another bump.
           head_msg=$(git log -1 --pretty=%s)
           case "$head_msg" in
             "ci: bump version to "*)
