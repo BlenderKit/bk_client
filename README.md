@@ -93,6 +93,16 @@ go generate ./...                   # regenerate docs/openapi.json and docs/API.
 go build .                          # build a Client for the current platform
 ```
 
+### Performance checks
+
+Pull requests compare their base and head commits on the same CI runner with
+the same Go toolchain and `GOMAXPROCS=2`. Five interleaved samples are collected
+per commit, and the check fails when a benchmark's median time or allocations
+exceed 200% of its baseline. Invalid or incomplete results fail the check too.
+Main-branch pushes compare against the previous main revision and publish median
+results to the historical benchmark chart. Historical cross-run comparisons
+are informational; they do not determine whether the check passes.
+
 ## API
 
 The Client exposes a local HTTP API (default port **62485**). It is documented from
