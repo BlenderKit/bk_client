@@ -104,6 +104,32 @@ a single source of truth and published in two formats:
 See [`client/README.md`](client/README.md) for how the Client is started and how the
 docs stay in sync with the code.
 
+### OAuth token refresh failures
+
+Token refresh outcomes are delivered as `login` tasks to all connected add-ons.
+Failed refreshes have status `error` and include these fields in `result`:
+
+| Field | Meaning |
+| --- | --- |
+| `refresh_error` | `true` identifies a failed token refresh. |
+| `error_code` | OAuth error from the server, or an empty string if unavailable. |
+| `http_status` | Server HTTP status, or `-1` when no HTTP response is available. |
+| `retryable` | `true` for network failures, HTTP 429/5xx, and malformed HTTP 200 responses, unless the server reports `invalid_grant`. |
+| `reauth_required` | `true` when the server reports `invalid_grant`. |
+
+Add-ons should clear local credentials and offer login again only when
+`reauth_required` is `true`. Session expiry is not a user-initiated logout:
+do not revoke tokens or show a successful logout notification.
+
+For temporary failures, preserve credentials and retry later with backoff.
+Other errors also should not automatically log the user out; surface the error
+and avoid immediate repeated requests. The Client reports the failure but does
+not schedule retries itself.
+
+Because refresh results are broadcast, each add-on should handle refresh errors
+only while it has a refresh request in flight, rather than reacting to another
+connected application's failed refresh.
+
 ## Roadmap
 
 Planned work for this repository (tracked incrementally):
