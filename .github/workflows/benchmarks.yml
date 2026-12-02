@@ -1,6 +1,9 @@
 name: Performance benchmarks
 on:
   push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -11,17 +14,45 @@ jobs:
   benchmark:
     name: Run performance benchmarks
     runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+      GOMAXPROCS: "2"
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
       - uses: actions/setup-go@v7
         with:
-          go-version: "stable"
           go-version-file: './client/go.mod'
           cache-dependency-path: './client/go.sum'
-      - name: Run benchmark
-        run: cd client && go test -run=^$ -bench=. -benchmem -benchtime=1s -count=1 | tee test_result.txt
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Test benchmark comparison
+        run: python -m unittest discover -s .github/tests -v
+      - name: Prepare baseline
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE_SHA" ] || [[ "$BASE_SHA" =~ ^0+$ ]]; then
+            BASE_SHA="$(git rev-parse HEAD^)"
+          fi
+          git worktree add --detach "$RUNNER_TEMP/benchmark-base" "$BASE_SHA"
+          go version
+      - name: Run base and head benchmarks
+        run: |
+          set -euo pipefail
+          for sample in 1 2 3 4 5; do
+            echo "Benchmark sample $sample/5"
+            (cd "$RUNNER_TEMP/benchmark-base/client" && go test -run=^$ -bench=. -benchmem -benchtime=1s -count=1) | tee -a "$RUNNER_TEMP/benchmark-base.txt"
+            (cd client && go test -run=^$ -bench=. -benchmem -benchtime=1s -count=1) | tee -a "$RUNNER_TEMP/benchmark-head.txt"
+          done
+      - name: Compare same-runner medians
+        run: python .github/compare_benchmarks.py "$RUNNER_TEMP/benchmark-base.txt" "$RUNNER_TEMP/benchmark-head.txt" client/test_result.txt
 
       - name: Store benchmark result
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !cancelled() && hashFiles('client/test_result.txt') != ''
         uses: benchmark-action/github-action-benchmark@v1
         with:
           name: "Performance Benchmarks - bk_client"
@@ -30,9 +61,8 @@ jobs:
           output-file-path: client/test_result.txt
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: true
-          # Show alert with commit comment on detecting possible performance regression
+          # Historical runs can use different runners; the same-runner step gates regressions.
           alert-threshold: '200%'
-          # comment-on-alert: true
           comment-always: true
-          fail-on-alert: true
+          fail-on-alert: false
           alert-comment-cc-users: '@agajdosi'

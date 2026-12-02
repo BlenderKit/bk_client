@@ -24,6 +24,7 @@ include = [
     "pyproject.toml",
     "client/**.py",
     "dev.py",
+    ".github/**/*.py",
 ]
 exclude = [
     "out",
@@ -64,6 +65,15 @@ ignore = [
 # add-on discovery logic. These patterns are by design, so we relax the rules
 # that fight them while keeping the rest of the strict ruleset (incl. docstrings).
 [tool.ruff.lint.per-file-ignores]
+".github/compare_benchmarks.py" = [
+    "INP001",  # Standalone CI command, not an importable package.
+    "T201",    # Print the performance comparison to the CI log.
+    "TRY003",  # Report which benchmark input is invalid.
+]
+".github/tests/**" = [
+    "INP001",  # unittest discovers standalone test modules.
+    "PLR2004", # Numeric fixtures exercise the regression threshold.
+]
 "client/tools/**" = [
     "T201",    # print - used as the stdout IPC protocol (BK_STATUS, BK_PROGRESS…)
     "BLE001",  # blind except - robustness inside the Blender sandbox

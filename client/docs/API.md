@@ -2,7 +2,7 @@
 
 > Generated from `internal/apispec` by `cmd/apidocgen`. Do not edit by hand.
 
-**Client version:** `1.13.14`
+**Client version:** `1.13.15`
 
 The Client is a local HTTP server (default port **62485**) that bridges Blendkit DCC add-ons (Blender, Godot, and embedders such as Maya and Rhino) with the Blendkit web service.
 
@@ -258,7 +258,7 @@ Browser redirect target after the user logs in on blendkit.com. Validates the OA
 
 #### `POST /refresh_token`
 
-Refreshes the access token using a refresh token. On success a 'login' task is delivered to every connected app; on failure the apps are logged out.
+Refreshes the access token using a refresh token. Outcomes are delivered as 'login' tasks to every connected app. Failed refreshes have status 'error' and result fields refresh_error, error_code, http_status, retryable and reauth_required. Only an OAuth invalid_grant error sets reauth_required to true; add-ons should clear local credentials and offer login again without revoking tokens or showing a logout-success notification. Network failures, HTTP 429/5xx and malformed HTTP 200 responses are retryable unless invalid_grant is reported. Other errors should be surfaced without automatically logging out. Add-ons should preserve credentials and implement retry backoff; the Client does not schedule retries. Because results are broadcast, each add-on should handle refresh errors only while it has a refresh request in flight.
 
 - **Handler:** `RefreshTokenHandler`
 - **Versioned alias:** `/vX.Y/refresh_token`

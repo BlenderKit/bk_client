@@ -107,6 +107,31 @@ func consumerExchangeHandler(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, redirectURL, http.StatusPermanentRedirect)
 }
 
+func refreshErrorResult(refreshToken string, status int, body []byte) map[string]interface{} {
+	if refreshToken == "" {
+		return nil
+	}
+
+	var oauthError struct {
+		Error string `json:"error"`
+	}
+	if len(body) > 0 {
+		_ = json.Unmarshal(body, &oauthError)
+	}
+
+	reauthRequired := oauthError.Error == "invalid_grant"
+	retryable := !reauthRequired &&
+		(status < 0 || status == http.StatusOK || status == http.StatusTooManyRequests ||
+			status >= http.StatusInternalServerError)
+	return map[string]interface{}{
+		"refresh_error":   true,
+		"error_code":      oauthError.Error,
+		"http_status":     status,
+		"retryable":       retryable,
+		"reauth_required": reauthRequired,
+	}
+}
+
 // GetTokens sends a request to the server to get tokens. It returns the response JSON, status code and error message as string.
 // Parameter authCode is the authorization code - if it's not empty, it's used to get the tokens in grant_type "authorization_code".
 // Parameter refreshToken is the refresh token - if it's not empty, it's used to get the tokens in grant_type "refresh_token".
@@ -116,12 +141,12 @@ func GetTokens(authCode string, refreshToken string, verificationData OAuth2Veri
 	if authCode == "" && refreshToken == "" {
 		errMsg := "No authCode or refreshToken provided"
 		BKLog.Printf("%s %s", EmoError, errMsg)
-		return nil, -1, errMsg, ""
+		return refreshErrorResult(refreshToken, -1, nil), -1, errMsg, ""
 	}
 	if authCode != "" && refreshToken != "" {
 		errMsg := "Both authCode and refreshToken provided"
 		BKLog.Printf("%s %s", EmoError, errMsg)
-		return nil, -1, errMsg, ""
+		return refreshErrorResult(refreshToken, -1, nil), -1, errMsg, ""
 	}
 	data := url.Values{}
 
@@ -155,7 +180,7 @@ func GetTokens(authCode string, refreshToken string, verificationData OAuth2Veri
 		errMsg := fmt.Sprintf("Request initialization error: %v", err)
 		details := fmt.Sprintf(", request: %v", req)
 		BKLog.Printf("%s %s%s", EmoError, errMsg, details)
-		return nil, -1, errMsg, details
+		return refreshErrorResult(refreshToken, -1, nil), -1, errMsg, details
 	}
 
 	req.Header = getHeaders("", *SystemID, verificationData.AddonVersion, verificationData.PlatformVersion, verificationData.AppID) // Does not make sense to send old API key here
@@ -165,7 +190,7 @@ func GetTokens(authCode string, refreshToken string, verificationData OAuth2Veri
 		errMsg := fmt.Sprintf("Making request error: %v", err)
 		details := fmt.Sprintf(", response: %v", resp)
 		BKLog.Printf("%s %s%s", EmoError, errMsg, details)
-		return nil, -1, errMsg, details
+		return refreshErrorResult(refreshToken, -1, nil), -1, errMsg, details
 	}
 	defer resp.Body.Close()
 
@@ -174,14 +199,14 @@ func GetTokens(authCode string, refreshToken string, verificationData OAuth2Veri
 		errMsg := fmt.Sprintf("Reading response body error: %v", err)
 		details := fmt.Sprintf(", response: %v, body: %s", resp, string(body))
 		BKLog.Printf("%s %s%s", EmoError, errMsg, details)
-		return nil, resp.StatusCode, errMsg, details
+		return refreshErrorResult(refreshToken, resp.StatusCode, body), resp.StatusCode, errMsg, details
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		errMsg := fmt.Sprintf("Wrong response status: %s", resp.Status)
 		details := fmt.Sprintf(", response: %v, body: %s", resp, string(body))
 		BKLog.Printf("%s %s%s", EmoError, errMsg, details)
-		return nil, resp.StatusCode, errMsg, details
+		return refreshErrorResult(refreshToken, resp.StatusCode, body), resp.StatusCode, errMsg, details
 	}
 
 	var respJSON map[string]interface{}
@@ -190,7 +215,7 @@ func GetTokens(authCode string, refreshToken string, verificationData OAuth2Veri
 		errMsg := fmt.Sprintf("Error decoding response JSON: %v", err)
 		details := fmt.Sprintf(", response: %v, body: %s", resp, string(body))
 		BKLog.Printf("%s %s%s", EmoError, errMsg, details)
-		return nil, resp.StatusCode, errMsg, details
+		return refreshErrorResult(refreshToken, resp.StatusCode, body), resp.StatusCode, errMsg, details
 	}
 
 	BKLog.Printf("%s Token retrieval OK (grant type: %s)", EmoIdentity, data.Get("grant_type"))
@@ -226,7 +251,8 @@ func RefreshTokenHandler(w http.ResponseWriter, r *http.Request) {
 
 // RefreshToken refreshes the access token using the refresh token. It calls GetTokens with the refresh token and "refresh_token" grant type.
 // If the request is successful, it creates Tasks with status finished for all appIDs with the response JSON -> refreshing the token in all add-ons.
-// If the request fails, it creates Tasks with status error for all appIDs -> logout in all add-ons.
+// If the request fails, it creates error Tasks with structured refresh metadata so
+// each add-on can distinguish an expired login from a temporary failure.
 func RefreshToken(data RefreshTokenData) {
 	verificationData := OAuth2VerificationData{
 		State:        "",
