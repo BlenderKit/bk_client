@@ -1257,7 +1257,9 @@ class MaterialXNodeBuilder:
         """
         return self.create_mtlx_input(node, input_name, value=value, nodename=nodename, node_type=input_type)
 
-    def add_output(self, nodegraph: mx.NodeGraph, name: str, output_type: str, nodename: str) -> mx.Output | None:
+    def add_output(
+        self, nodegraph: mx.NodeGraph, name: str, output_type: str, nodename: str, source_output: str = "out"
+    ) -> mx.Output | None:
         """Add an output to a nodegraph.
 
         Args:
@@ -1275,6 +1277,8 @@ class MaterialXNodeBuilder:
 
             if output:
                 output.setNodeName(nodename)
+                if source_output != "out":
+                    output.setOutputString(source_output)
                 self.logger.debug("Added output %s connected to %s", valid_name, nodename)
 
         except Exception:
@@ -1765,7 +1769,7 @@ class MaterialXLibraryBuilder:
                 converter.format_value_string(converter.convert_value(value, input_type), input_type)
             )
 
-    def add_output(self, name: str, output_type: str, nodename: str):
+    def add_output(self, name: str, output_type: str, nodename: str, source_output: str = "out"):
         """Add an output node to the nodegraph.
 
         Args:
@@ -1774,7 +1778,7 @@ class MaterialXLibraryBuilder:
             nodename: The connected node name
         """
         if self.nodegraph:
-            self.node_builder.add_output(self.nodegraph, name, output_type, nodename)
+            self.node_builder.add_output(self.nodegraph, name, output_type, nodename, source_output)
 
     def set_material_surface(self, surface_node_name: str):
         """Set the surface shader for the material.
