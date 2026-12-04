@@ -1,6 +1,61 @@
 package main
 
-import "testing"
+import (
+	"bytes"
+	"encoding/json"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestOAuth2VerificationDataHandlerDoesNotLogSecrets(t *testing.T) {
+	var output bytes.Buffer
+	previousLog := BKLog
+	BKLog = log.New(&output, "", 0)
+	OAuth2SessionsMux.Lock()
+	previousSessions := OAuth2Sessions
+	OAuth2Sessions = make(map[string]OAuth2VerificationData)
+	OAuth2SessionsMux.Unlock()
+	t.Cleanup(func() {
+		BKLog = previousLog
+		OAuth2SessionsMux.Lock()
+		OAuth2Sessions = previousSessions
+		OAuth2SessionsMux.Unlock()
+	})
+
+	data := OAuth2VerificationData{
+		MinimalTaskData: MinimalTaskData{AppID: 12345},
+		CodeVerifier:    "test-private-code-verifier",
+		State:           "test-private-oauth-state",
+	}
+	body, err := json.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/oauth2/verification_data", bytes.NewReader(body))
+	response := httptest.NewRecorder()
+	OAuth2VerificationDataHandler(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusOK)
+	}
+	OAuth2SessionsMux.Lock()
+	stored := OAuth2Sessions[data.State]
+	OAuth2SessionsMux.Unlock()
+	if stored != data {
+		t.Error("OAuth verification data was not preserved")
+	}
+	if !strings.Contains(output.String(), "Add-on (12345) has created OAuth2 session.") {
+		t.Error("OAuth session creation was not logged")
+	}
+	for _, secret := range []string{data.CodeVerifier, data.State} {
+		if strings.Contains(output.String(), secret) {
+			t.Error("OAuth session log contains a secret")
+		}
+	}
+}
 
 func TestRefreshErrorResult(t *testing.T) {
 	tests := []struct {
