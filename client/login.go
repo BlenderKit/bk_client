@@ -53,7 +53,7 @@ func OAuth2VerificationDataHandler(w http.ResponseWriter, r *http.Request) {
 	OAuth2SessionsMux.Lock()
 	OAuth2Sessions[data.State] = data
 	OAuth2SessionsMux.Unlock()
-	BKLog.Printf("%s Add-on (%v) has created OAuth2 session (code_verifier=%s, state=%s).", EmoIdentity, data.AppID, data.CodeVerifier, data.State)
+	BKLog.Printf("%s Add-on (%v) has created OAuth2 session.", EmoIdentity, data.AppID)
 	w.WriteHeader(http.StatusOK)
 }
 
