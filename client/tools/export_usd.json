@@ -1,6 +1,6 @@
 {
   "name": "Export USD",
-  "description": "Opens a downloaded Blendkit .blend, unpacks its packed textures, flattens shader node groups and exports a self-contained UsdPreviewSurface .usd file. Optionally also emits standalone MaterialX (.mtlx) materials plus a name-keyed mapping JSON alongside the .usd.",
+  "description": "Opens a downloaded Blendkit .blend, unpacks its packed textures, flattens shader node groups and exports a self-contained UsdPreviewSurface .usd file. Meshes keep one GeomSubset per material they use, and <stem>.export.json records the export format version so callers can re-export caches written by an older recipe. Optionally also emits standalone MaterialX (.mtlx) materials plus a name-keyed mapping JSON alongside the .usd.",
   "software": "blender",
   "params": [
     {

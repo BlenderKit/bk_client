@@ -45,6 +45,29 @@ from typing import Any
 
 import bpy  # type: ignore[import-not-found]
 
+EXPORT_FORMAT_VERSION = 2
+"""Version of the exported USD layout, written next to it in ``<stem>.export.json``.
+
+Bump it when an export change means cached exports must be redone; callers
+delete a cached ``.usd`` whose stamp is missing or older before asking for a
+new export (the Client reuses any existing output file).
+
+- 2: rigged multi-material meshes keep every material as a ``GeomSubset``
+  instead of being collapsed to their dominant material.
+"""
+
+
+def export_stamp_path(out_usd: str) -> str:
+    """Path of the ``<stem>.export.json`` stamp written next to *out_usd*."""
+    return os.path.splitext(out_usd)[0] + ".export.json"
+
+
+def write_export_stamp(out_usd: str) -> None:
+    """Record :data:`EXPORT_FORMAT_VERSION` for a finished export of *out_usd*."""
+    with open(export_stamp_path(out_usd), "w", encoding="utf-8") as fh:
+        json.dump({"export_format_version": EXPORT_FORMAT_VERSION}, fh)
+
+
 # ---------------------------------------------------------------------------
 # Stdout protocol helpers
 # ---------------------------------------------------------------------------
@@ -600,27 +623,22 @@ def _split_meshes_by_material() -> None:
 
 
 def _force_single_material_per_mesh() -> None:
-    """Reduce every mesh to EXACTLY one material slot.
+    """Drop unused material slots; collapse meshes that use only one material.
 
     Runs after the split pass to catch:
-    - meshes whose ``mesh.separate`` left multiple slots referenced
-      (Blender refuses to split when only one slot is actually used
-      and we don't catch that earlier);
-    - rigged meshes we deliberately did NOT split (those still may have
-      unused slots that Maya/USD mis-bind to).
+    - meshes whose ``mesh.separate`` left extra, unused slots behind;
+    - rigged / deformed meshes we deliberately did NOT split.
 
-    Strategy:
-      - count faces per material_index;
-      - pick the slot with the most faces (dominant material) — this is
-        a destructive choice for genuinely multi-material rigged meshes,
-        but per user request: "keep only one material per mesh, remove
-        the assignments of others" because Maya GeomSubset binding is
-        unreliable;
-      - reassign all faces to slot 0, keep only that one material.
+    A mesh whose faces use a single material is reduced to exactly that one
+    slot. A mesh whose faces genuinely use several materials (only rigged or
+    otherwise unsplittable meshes get here) keeps every used material: its
+    slots are compacted to the used ones and ``wm.usd_export`` writes one
+    ``GeomSubset`` per material. Collapsing those to the dominant material
+    used to repaint whole parts of a character (boots, face) with the wrong
+    textures in Maya and Houdini.
     """
-    from collections import Counter
-
     forced = 0
+    kept = 0
     for obj in bpy.context.scene.objects:
         if obj.type != "MESH" or obj.data is None:
             continue
@@ -631,29 +649,32 @@ def _force_single_material_per_mesh() -> None:
         if len(polys) == 0:
             continue
 
-        hist = Counter(p.material_index for p in polys)
-        # Dominant slot index (the one most faces use).
-        dom_idx, dom_count = hist.most_common(1)[0]
-        dom_mat = slots[dom_idx].material if 0 <= dom_idx < len(slots) else None
-        dom_name = dom_mat.name if dom_mat else "<None>"
-        total = len(polys)
-        lost = total - dom_count
+        indices = [0] * len(polys)
+        polys.foreach_get("material_index", indices)
+        # Distinct materials in face order of first use, and slot -> new slot.
+        used: list = []
+        remap: dict[int, int] = {}
+        for idx in sorted(set(indices)):
+            mat = slots[idx].material if 0 <= idx < len(slots) else None
+            if mat not in used:
+                used.append(mat)
+            remap[idx] = used.index(mat)
 
-        # Clear all slots then re-append only the dominant material.
         obj.data.materials.clear()
-        if dom_mat is not None:
-            obj.data.materials.append(dom_mat)
-        for p in polys:
-            p.material_index = 0
-        forced += 1
+        for mat in used:
+            obj.data.materials.append(mat)
+        polys.foreach_set("material_index", [remap[i] for i in indices])
+        obj.data.update()
 
-        msg = f"force-single: {obj.name!r} -> {dom_name!r} (was slot[{dom_idx}], {dom_count}/{total} faces"
-        if lost > 0:
-            msg += f", {lost} face(s) reassigned from other slots"
-        msg += ")"
-        log(msg)
+        names = ", ".join(m.name if m else "<None>" for m in used)
+        if len(used) == 1:
+            forced += 1
+            log(f"force-single: {obj.name!r} -> {names!r} (dropped {len(slots) - 1} unused slot(s))")
+        else:
+            kept += 1
+            log(f"force-single: {obj.name!r} keeps {len(used)} materials as GeomSubsets ({names})")
 
-    log(f"force-single: reduced {forced} mesh(es) to single material")
+    log(f"force-single: reduced {forced} mesh(es) to single material, kept {kept} multi-material mesh(es)")
 
 
 def _remove_empty_uv_layers() -> None:
@@ -1977,7 +1998,7 @@ def export_to_usd(
     progress(0.48, "Renamed shader nodes")
 
     # Emit standalone MaterialX materials while the material graphs are still
-    # intact (the destructive split/force-single passes below drop material
+    # intact (the split/force-single passes below drop unused material
     # slots). Skipped gracefully if MaterialX is unavailable.
     mtlx_mapping: dict | None = None
     if export_mtlx:
@@ -2129,6 +2150,10 @@ def main() -> int:
         error("out_usd not provided")
         return 1
 
+    # A stamp from an earlier export must not vouch for this one if it fails.
+    with contextlib.suppress(OSError):
+        os.remove(export_stamp_path(out_usd))
+
     try:
         # Callers usually launch Blender with the .blend already open; reopening costs seconds on large files.
         already_open = bool(bpy.data.filepath) and os.path.normcase(
@@ -2154,6 +2179,10 @@ def main() -> int:
                 os.remove(partial)
         return 1
 
+    try:
+        write_export_stamp(out_usd)
+    except OSError as exc:
+        log(f"export stamp not written (callers will re-export next time): {exc}")
     progress(1.0, "done")
     done(primary or out_usd)
     return 0
