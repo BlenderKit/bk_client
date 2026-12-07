@@ -414,8 +414,162 @@ def _ungroup_all(node_tree: bpy.types.NodeTree, owner: bpy.types.ID) -> int:
     return expanded
 
 
+def _socket_by_identifier(sockets, identifier: str):
+    """Find a socket by its unique identifier (names repeat, e.g. Mix's float/vector/color "A")."""
+    return next((sock for sock in sockets if sock.identifier == identifier), None)
+
+
+def _assign_default(socket, value) -> None:
+    """Set ``socket.default_value`` from a value of another socket type, converting like Blender's implicit casts."""
+    if socket is None or not hasattr(socket, "default_value") or value is None:
+        return
+    target = socket.default_value
+    try:
+        values = list(value)
+    except TypeError:
+        values = None
+    try:
+        target_len = len(target)
+    except TypeError:
+        target_len = None
+    with contextlib.suppress(Exception):
+        if target_len is None:
+            socket.default_value = sum(values[:3]) / max(len(values[:3]), 1) if values is not None else value
+        elif values is None:
+            socket.default_value = [float(value)] * min(target_len, 3) + [1.0] * (target_len - 3)
+        else:
+            padded = values[:target_len] + [1.0] * (target_len - len(values))
+            socket.default_value = padded
+
+
+def _plain_value(value):
+    """Detach a socket value from Blender memory (arrays stay bound to their socket and die with its node)."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    try:
+        return tuple(value)
+    except TypeError:
+        return value
+
+
+def _set_constant(tree, socket, value, depth: int = 0) -> None:
+    """Give ``socket`` a constant; a Reroute holds no value, so pass the constant on to what it feeds."""
+    if socket.node.type != "REROUTE":
+        _assign_default(socket, value)
+        return
+    if depth > 64:
+        return
+    for link in list(socket.node.outputs[0].links):
+        to_socket = link.to_socket
+        tree.links.remove(link)
+        _set_constant(tree, to_socket, value, depth + 1)
+
+
+def _copy_color_ramp(src, dst) -> None:
+    for attr in ("color_mode", "interpolation", "hue_interpolation"):
+        with contextlib.suppress(Exception):
+            setattr(dst, attr, getattr(src, attr))
+    elements = list(src.elements)
+    while len(dst.elements) > 1:
+        dst.elements.remove(dst.elements[-1])
+    dst.elements[0].position = elements[0].position
+    dst.elements[0].color = elements[0].color
+    for element in elements[1:]:
+        dst.elements.new(element.position).color = element.color
+
+
+def _copy_curve_mapping(src, dst) -> None:
+    for attr in (
+        "use_clip",
+        "clip_min_x",
+        "clip_min_y",
+        "clip_max_x",
+        "clip_max_y",
+        "extend",
+        "tone",
+        "black_level",
+        "white_level",
+    ):
+        with contextlib.suppress(Exception):
+            setattr(dst, attr, getattr(src, attr))
+    for src_curve, dst_curve in zip(src.curves, dst.curves, strict=False):
+        points = list(src_curve.points)
+        while len(dst_curve.points) > 2:
+            dst_curve.points.remove(dst_curve.points[-1])
+        for dst_point, src_point in zip(dst_curve.points, points[:2], strict=False):
+            dst_point.location = src_point.location
+            dst_point.handle_type = src_point.handle_type
+        for src_point in points[2:]:
+            dst_curve.points.new(*src_point.location).handle_type = src_point.handle_type
+    with contextlib.suppress(Exception):
+        dst.update()
+
+
+def _same_value(a, b) -> bool:
+    try:
+        return a == b or tuple(a) == tuple(b)
+    except TypeError:
+        return False
+
+
+def _copy_node_state(src, dst) -> None:
+    """Copy a node's settings, owned ramp/curve data and every input value onto a fresh node of the same type.
+
+    Every write makes Blender re-validate the whole tree, which gets slow once flattened trees reach
+    thousands of nodes, so only values that differ from the fresh node's defaults are written.
+    """
+    for attr in ("hide", "mute"):
+        if getattr(src, attr) != getattr(dst, attr):
+            with contextlib.suppress(Exception):
+                setattr(dst, attr, getattr(src, attr))
+    for prop in src.bl_rna.properties:
+        if prop.is_readonly or prop.identifier in _NODE_COPY_SKIP:
+            continue
+        value = getattr(src, prop.identifier, None)
+        if _same_value(value, getattr(dst, prop.identifier, None)):
+            continue
+        with contextlib.suppress(Exception):
+            setattr(dst, prop.identifier, value)
+    if getattr(src, "color_ramp", None) is not None and getattr(dst, "color_ramp", None) is not None:
+        _copy_color_ramp(src.color_ramp, dst.color_ramp)
+    if getattr(src, "mapping", None) is not None and getattr(dst, "mapping", None) is not None:
+        _copy_curve_mapping(src.mapping, dst.mapping)
+    # Data-type/mode properties set above decide the socket layout, so match sockets afterwards.
+    for src_socket in src.inputs:
+        if src_socket.is_linked or not hasattr(src_socket, "default_value"):
+            continue
+        dst_socket = _socket_by_identifier(dst.inputs, src_socket.identifier)
+        if dst_socket is None or _same_value(src_socket.default_value, dst_socket.default_value):
+            continue
+        with contextlib.suppress(Exception):
+            dst_socket.default_value = src_socket.default_value
+
+
+_NODE_COPY_SKIP = frozenset(
+    {
+        "rna_type",
+        "name",
+        "parent",
+        "select",
+        "location",
+        "location_absolute",
+        "width",
+        "height",
+        "label",
+        "show_options",
+        "show_preview",
+        "show_texture",
+        "use_custom_color",
+        "color",
+    }
+)
+
+
 def _manual_inline(parent_tree: bpy.types.NodeTree, group_node: bpy.types.Node) -> bool:
-    """Fallback manual inlining if the group_ungroup operator fails (e.g. on complex node groups with reroutes).
+    """Inline a node group by hand (``node.group_ungroup`` needs a node editor, which background Blender lacks).
+
+    Copies every inner node with its settings, input values and ramp/curve data, then rewires by socket
+    identifier so duplicate socket names (Mix "A"/"B", Map Range "From Min"...) land on the right socket.
 
     Args:
         parent_tree: The node tree into which the group should be inlined.
@@ -430,39 +584,62 @@ def _manual_inline(parent_tree: bpy.types.NodeTree, group_node: bpy.types.Node) 
             return False
         copies = {}
         for n in inner.nodes:
-            if n.bl_idname in ("NodeGroupInput", "NodeGroupOutput"):
+            if n.bl_idname in ("NodeGroupInput", "NodeGroupOutput", "NodeFrame"):
                 continue
             new = parent_tree.nodes.new(n.bl_idname)
-            for attr in ("label", "location", "width", "height"):
-                with contextlib.suppress(Exception):
-                    setattr(new, attr, getattr(n, attr))
-            for prop in n.bl_rna.properties:
-                if prop.is_readonly or prop.identifier in ("rna_type", "name"):
-                    continue
-                with contextlib.suppress(Exception):
-                    setattr(new, prop.identifier, getattr(n, prop.identifier))
+            _copy_node_state(n, new)
             copies[n] = new
 
+        def external_source(identifier):
+            """(linked source socket, default value) feeding the group node's input ``identifier``."""
+            ext = _socket_by_identifier(group_node.inputs, identifier)
+            if ext is None:
+                return None, None
+            if ext.is_linked:
+                return ext.links[0].from_socket, None
+            return None, _plain_value(getattr(ext, "default_value", None))
+
+        constants = []  # (socket, value): applied once every link exists, so reroutes can forward them
         for lnk in inner.links:
+            if not lnk.is_valid or lnk.is_muted:
+                continue
             fn, fs = lnk.from_node, lnk.from_socket
             tn, ts = lnk.to_node, lnk.to_socket
+            if fn.bl_idname == "NodeFrame" or tn.bl_idname == "NodeFrame":
+                continue
+            if tn.bl_idname == "NodeGroupOutput":
+                ext_out = _socket_by_identifier(group_node.outputs, ts.identifier)
+                if ext_out is None:
+                    continue
+                if fn.bl_idname == "NodeGroupInput":  # pass-through: group input straight to group output
+                    source, value = external_source(fs.identifier)
+                else:
+                    source, value = _socket_by_identifier(copies[fn].outputs, fs.identifier), None
+                for ext_link in list(ext_out.links):
+                    if source is not None:
+                        parent_tree.links.new(source, ext_link.to_socket)
+                    else:
+                        to_socket = ext_link.to_socket
+                        parent_tree.links.remove(ext_link)
+                        constants.append((to_socket, value))
+                continue
+            target = _socket_by_identifier(copies[tn].inputs, ts.identifier)
+            if target is None:
+                continue
             if fn.bl_idname == "NodeGroupInput":
-                ext = group_node.inputs.get(fs.name)
-                if ext and ext.is_linked:
-                    parent_tree.links.new(ext.links[0].from_socket, copies[tn].inputs[ts.name])
-                elif ext is not None:
-                    with contextlib.suppress(Exception):
-                        copies[tn].inputs[ts.name].default_value = ext.default_value
-
-            elif tn.bl_idname == "NodeGroupOutput":
-                ext = group_node.outputs.get(ts.name)
-                if ext:
-                    for ext_link in list(ext.links):
-                        parent_tree.links.new(copies[fn].outputs[fs.name], ext_link.to_socket)
+                source, value = external_source(fs.identifier)
+                if source is not None:
+                    parent_tree.links.new(source, target)
+                else:
+                    constants.append((target, value))
             else:
-                parent_tree.links.new(copies[fn].outputs[fs.name], copies[tn].inputs[ts.name])
+                source = _socket_by_identifier(copies[fn].outputs, fs.identifier)
+                if source is not None:
+                    parent_tree.links.new(source, target)
 
         parent_tree.nodes.remove(group_node)
+        for socket, value in constants:
+            _set_constant(parent_tree, socket, value)
         return True
     except Exception as exc:
         log(f"flatten: manual inline failed: {exc}")

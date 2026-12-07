@@ -1080,6 +1080,247 @@ def _map_mix(node, builder, input_nodes_by_index: dict) -> str | None:
     return result
 
 
+def _is_ref(value) -> bool:
+    return isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], str)
+
+
+class _Expr:
+    """Expand one Blender node into several MaterialX nodes built from pinned stdlib nodedefs.
+
+    Operands are either refs ``(node_name, output)`` or literals (float / list), so a
+    constant input becomes a value on the consuming node instead of an extra node.
+    """
+
+    def __init__(self, node, builder, input_nodes_by_index):
+        self.node = node
+        self.builder = builder
+        self.inputs = input_nodes_by_index or {}
+        self._count = 0
+
+    def add(self, nodedef: str, label: str, inputs: dict):
+        self._count += 1
+        values = {k: v for k, v in inputs.items() if not _is_ref(v)}
+        name = self.builder.add_defined_node(nodedef, f"{label}_{self.node.name}_{self._count}", **values)
+        if name is None:
+            raise RuntimeError(f"MaterialX nodedef {nodedef} is missing")
+        for port, value in inputs.items():
+            if _is_ref(value):
+                self.builder.connect_source(value, name, port)
+        return (name, "out")
+
+    def socket(self, index: int, mtlx_type: str):
+        """The value feeding input ``index``: a ref (converted to ``mtlx_type``) or the unlinked default."""
+        source = _linked_source(self.builder, self.inputs, index)
+        if source is None:
+            value = getattr(self.node.inputs[index], "default_value", 0.0)
+            if mtlx_type == "float":
+                return float(value) if not hasattr(value, "__len__") else float(list(value)[0])
+            if not hasattr(value, "__len__"):
+                return [float(value)] * 3
+            return [float(v) for v in list(value)[:3]]
+        ref = (source[0], source[1])
+        if source[2] and source[2] != mtlx_type:
+            ref = self.add(f"ND_convert_{source[2]}_{mtlx_type}", "convert", {"in": ref})
+        return ref
+
+    def named(self, name: str, mtlx_type: str):
+        """Like ``socket`` but by socket name; Blender adds hidden sockets (e.g. LightIndex) that shift indices."""
+        return self.socket(_socket_index(self.node, name), mtlx_type)
+
+    def linked(self, index: int) -> bool:
+        return _linked_source(self.builder, self.inputs, index) is not None
+
+    # float helpers; literal-only operands fold in Python
+    def _fold(self, op, a, b, nodedef: str, label: str):
+        if not _is_ref(a) and not _is_ref(b):
+            return op(a, b)
+        return self.add(nodedef, label, {"in1": a, "in2": b})
+
+    def mul(self, a, b):
+        return self._fold(lambda x, y: x * y, a, b, "ND_multiply_float", "mul")
+
+    def plus(self, a, b):
+        return self._fold(lambda x, y: x + y, a, b, "ND_add_float", "add")
+
+    def minus(self, a, b):
+        return self._fold(lambda x, y: x - y, a, b, "ND_subtract_float", "sub")
+
+    def div(self, a, b):
+        return self._fold(lambda x, y: x / y if y else 0.0, a, b, "ND_divide_float", "div")
+
+    def max(self, a, b):
+        return self._fold(max, a, b, "ND_max_float", "max")
+
+    def facing_cosine(self):
+        """|N . V| in world space; uses the shading normal unless the Normal socket is linked."""
+        normal_index = _socket_index(self.node, "Normal")
+        if self.linked(normal_index):
+            normal = self.add("ND_normalize_vector3", "normalize", {"in": self.socket(normal_index, "vector3")})
+        else:
+            normal = self.add("ND_normal_vector3", "normal", {"space": "world"})
+        view = self.add("ND_viewdirection_vector3", "view", {"space": "world"})
+        cosine = self.add("ND_dotproduct_vector3", "cos", {"in1": normal, "in2": view})
+        return self.add("ND_absval_float", "abscos", {"in": cosine})
+
+    def fresnel_dielectric(self, cosine, eta):
+        """Blender's ``fresnel_dielectric_cos``: exact unpolarised dielectric Fresnel, 1 on total internal reflection."""
+        g2 = self.plus(self.minus(self.mul(eta, eta), 1.0), self.mul(cosine, cosine))
+        g = self.add("ND_sqrt_float", "sqrt", {"in": self.max(g2, 0.0)})
+        a = self.div(self.minus(g, cosine), self.plus(g, cosine))
+        b = self.div(
+            self.minus(self.mul(cosine, self.plus(g, cosine)), 1.0),
+            self.plus(self.mul(cosine, self.minus(g, cosine)), 1.0),
+        )
+        fresnel = self.mul(self.mul(0.5, self.mul(a, a)), self.plus(1.0, self.mul(b, b)))
+        return self.add("ND_ifgreater_float", "tir", {"value1": g2, "value2": 0.0, "in1": fresnel, "in2": 1.0})
+
+
+def _expr_mapper(build):
+    """Adapt ``build(expr) -> ref`` to the NodeMapper call signature; returns the result node name."""
+
+    def mapper(node, builder, _input_nodes, input_nodes_by_index=None, *_rest):
+        expr = _Expr(node, builder, input_nodes_by_index)
+        ref = build(expr)
+        if ref is None:
+            return None
+        if not _is_ref(ref):  # fully constant result: materialise it
+            ref = expr.add("ND_constant_float", "constant", {"value": ref})
+        if ref[1] != "out":  # mappers hand back a node name, so expose a single-output node
+            ref = expr.add("ND_dot_float", "out", {"in": ref})
+        return ref[0]
+
+    return mapper
+
+
+def _map_fresnel(expr):
+    """Fresnel (IOR, Normal) -> Fac."""
+    eta = expr.max(expr.named("IOR", "float"), 1e-5)
+    return expr.fresnel_dielectric(expr.facing_cosine(), eta)
+
+
+def _map_layer_weight(expr):
+    """Layer Weight (Blend, Normal) -> Fresnel, Facing; Facing is registered as an output alias."""
+    blend = expr.named("Blend", "float")
+    cosine = expr.facing_cosine()
+    eta = expr.div(1.0, expr.max(expr.minus(1.0, blend), 1e-5))
+    fresnel = expr.fresnel_dielectric(cosine, eta)
+    if _is_ref(blend):
+        clamped = expr.add("ND_clamp_float", "clamp", {"in": blend, "low": 0.0, "high": 1.0 - 1e-5})
+        exponent = expr.add(
+            "ND_ifgreatereq_float",
+            "exponent",
+            {
+                "value1": clamped,
+                "value2": 0.5,
+                "in1": expr.div(0.5, expr.minus(1.0, clamped)),
+                "in2": expr.mul(2.0, clamped),
+            },
+        )
+    else:
+        clamped = min(max(blend, 0.0), 1.0 - 1e-5)
+        exponent = 2.0 * clamped if clamped < 0.5 else 0.5 / (1.0 - clamped)
+    facing = expr.minus(1.0, expr.add("ND_power_float", "pow", {"in1": cosine, "in2": exponent}))
+    if not _is_ref(fresnel):
+        fresnel = expr.add("ND_constant_float", "constant", {"value": fresnel})
+    if fresnel[1] != "out":
+        fresnel = expr.add("ND_dot_float", "out", {"in": fresnel})
+    if not hasattr(expr.builder, "output_aliases"):
+        expr.builder.output_aliases = {}
+    expr.builder.output_aliases[(fresnel[0], "Facing")] = facing
+    return fresnel
+
+
+def _map_rgb_to_bw(expr):
+    """RGB to BW: Rec.709 linear luminance, as Blender's default scene-linear space."""
+    color = expr.named("Color", "vector3")
+    return expr.add("ND_dotproduct_vector3", "luma", {"in1": color, "in2": [0.2126, 0.7152, 0.0722]})
+
+
+def _map_uvmap(expr):
+    """UV Map -> the mesh's first UV set; the target DCC's mesh decides what set that is."""
+    if getattr(expr.node, "uv_map", ""):
+        logger.info("UV Map node %s: named UV '%s' exported as the default UV set", expr.node.name, expr.node.uv_map)
+    uv = expr.add("ND_texcoord_vector2", "texcoord", {})
+    return expr.add("ND_convert_vector2_vector3", "uv3", {"in": uv})
+
+
+def _map_vector_rotate(expr):
+    """Vector Rotate: (v - center) rotated about an axis, + center; Blender angles are radians."""
+    node = expr.node
+    names = [socket.name for socket in node.inputs]
+    vector = expr.socket(names.index("Vector"), "vector3")
+    center = expr.socket(names.index("Center"), "vector3")
+    sign = -1.0 if getattr(node, "invert", False) else 1.0
+    current = vector if center == [0.0, 0.0, 0.0] else expr.add("ND_subtract_vector3", "center", {"in1": vector, "in2": center})
+    if not _is_ref(current):
+        current = expr.add("ND_constant_vector3", "constant", {"value": current})
+    mode = node.rotation_type
+    if mode == "EULER_XYZ":
+        rotation = expr.socket(names.index("Rotation"), "vector3")
+        if _is_ref(rotation):
+            logger.warning("Vector Rotate %s: linked Euler rotation is not supported; using its default", node.name)
+            rotation = [float(v) for v in node.inputs[names.index("Rotation")].default_value]
+        axes = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        order = (2, 1, 0) if sign < 0 else (0, 1, 2)
+        for axis in order:
+            if rotation[axis]:
+                current = expr.add(
+                    "ND_rotate3d_vector3",
+                    "rotate",
+                    {"in": current, "amount": sign * math.degrees(rotation[axis]), "axis": list(axes[axis])},
+                )
+    else:
+        axis = {"X_AXIS": [1.0, 0.0, 0.0], "Y_AXIS": [0.0, 1.0, 0.0], "Z_AXIS": [0.0, 0.0, 1.0]}.get(mode)
+        if axis is None:
+            axis = expr.socket(names.index("Axis"), "vector3")
+        angle = expr.mul(expr.socket(names.index("Angle"), "float"), sign * 180.0 / math.pi)
+        current = expr.add("ND_rotate3d_vector3", "rotate", {"in": current, "amount": angle, "axis": axis})
+    if center != [0.0, 0.0, 0.0]:
+        current = expr.add("ND_add_vector3", "uncenter", {"in1": current, "in2": center})
+    return current
+
+
+def _map_range_curved(expr):
+    """Float Map Range with Blender's stepped / smoothstep / smootherstep interpolation."""
+    node = expr.node
+    value = expr.named("Value", "float")
+    from_min, from_max = expr.named("From Min", "float"), expr.named("From Max", "float")
+    to_min, to_max = expr.named("To Min", "float"), expr.named("To Max", "float")
+    t = expr.div(expr.minus(value, from_min), expr.minus(from_max, from_min))
+    mode = node.interpolation_type
+    if mode == "STEPPED":
+        steps = expr.named("Steps", "float")
+        floored = expr.add("ND_floor_float", "floor", {"in": expr.mul(t, expr.plus(steps, 1.0))})
+        t = expr.div(floored, steps)
+        if getattr(node, "clamp", False):
+            t = expr.add("ND_clamp_float", "clamp", {"in": t, "low": 0.0, "high": 1.0})
+    else:  # smooth modes always clamp t to [0, 1]
+        t = expr.add("ND_clamp_float", "clamp", {"in": t, "low": 0.0, "high": 1.0})
+        if mode == "SMOOTHSTEP":  # t^2 (3 - 2t)
+            t = expr.mul(expr.mul(t, t), expr.minus(3.0, expr.mul(2.0, t)))
+        else:  # t^3 (t (6t - 15) + 10)
+            t = expr.mul(expr.mul(expr.mul(t, t), t), expr.plus(expr.mul(t, expr.minus(expr.mul(6.0, t), 15.0)), 10.0))
+    return expr.plus(to_min, expr.mul(t, expr.minus(to_max, to_min)))
+
+
+_SPACES = {"WORLD": "world", "OBJECT": "object"}
+
+
+def _map_vector_transform(expr):
+    """Vector Transform between world and object space (camera space has no MaterialX equivalent)."""
+    node = expr.node
+    vector = expr.named("Vector", "vector3")
+    source, target = _SPACES.get(node.convert_from), _SPACES.get(node.convert_to)
+    if not _is_ref(vector):
+        vector = expr.add("ND_constant_vector3", "constant", {"value": vector})
+    if source is None or target is None or source == target:
+        if source != target:
+            logger.warning("Vector Transform %s: camera space is not supported; passing the vector through", node.name)
+        return vector
+    kind = {"POINT": "transformpoint", "VECTOR": "transformvector", "NORMAL": "transformnormal"}[node.vector_type]
+    return expr.add(f"ND_{kind}_vector3", kind, {"in": vector, "fromspace": source, "tospace": target})
+
+
 def map_node_with_schema_enhanced(
     node,
     builder,
@@ -1443,6 +1684,12 @@ class NodeMapper:
             "NEW_GEOMETRY": NodeMapper.map_geometry_info_enhanced,
             "OBJECT_INFO": NodeMapper.map_object_info_enhanced,
             "LIGHT_PATH": NodeMapper.map_light_path_enhanced,
+            "FRESNEL": _expr_mapper(_map_fresnel),
+            "LAYER_WEIGHT": _expr_mapper(_map_layer_weight),
+            "RGBTOBW": _expr_mapper(_map_rgb_to_bw),
+            "UVMAP": _expr_mapper(_map_uvmap),
+            "VECTOR_ROTATE": _expr_mapper(_map_vector_rotate),
+            "VECT_TRANSFORM": _expr_mapper(_map_vector_transform),
         }
         return mappers.get(node_type)
 
@@ -2380,14 +2627,24 @@ class NodeMapper:
     def map_map_range_enhanced(
         node,
         builder: MaterialXBuilder,
-        input_nodes: dict,  # noqa: ARG004
-        input_nodes_by_index: dict | None = None,  # noqa: ARG004
+        input_nodes: dict,
+        input_nodes_by_index: dict | None = None,
         blender_node=None,  # noqa: ARG004
         constant_manager=None,
         exported_nodes=None,
     ) -> str:
-        """Enhanced map range mapping with type-safe input creation."""
-        return map_node_with_schema_enhanced(
+        """Map Range (float): linear -> ``range`` (Clamp maps to ``doclamp``); stepped/smooth -> explicit math."""
+        interpolation = getattr(node, "interpolation_type", "LINEAR")
+        if getattr(node, "data_type", "FLOAT") == "FLOAT" and interpolation in ("STEPPED", "SMOOTHSTEP", "SMOOTHERSTEP"):
+            return _expr_mapper(_map_range_curved)(node, builder, input_nodes, input_nodes_by_index)
+        if getattr(node, "data_type", "FLOAT") != "FLOAT" or interpolation != "LINEAR":
+            logger.warning(
+                "Map Range %s: %s/%s exported as a linear float map range",
+                node.name,
+                getattr(node, "data_type", "?"),
+                getattr(node, "interpolation_type", "?"),
+            )
+        name = map_node_with_schema_enhanced(
             node,
             builder,
             NODE_SCHEMAS["MAP_RANGE"],
@@ -2396,6 +2653,9 @@ class NodeMapper:
             constant_manager,
             exported_nodes,
         )
+        if getattr(node, "clamp", False) and name in builder.nodes:
+            builder.nodes[name].setInputValue("doclamp", True, "boolean")
+        return name
 
     # Legacy methods for backward compatibility
     @staticmethod
@@ -3532,9 +3792,10 @@ class MaterialXExporter:
                 input_node = payload
                 if input_node not in self.exported_nodes:
                     self._export_node(input_node)
-                input_nodes[input_socket.name] = self.exported_nodes[input_node]
-                input_nodes_by_index[i] = self.exported_nodes[input_node]
-                input_outputs_by_index[i] = mtlx_output_name(input_node, from_socket)
+                source_name, source_output = self._source_ref(input_node, from_socket)
+                input_nodes[input_socket.name] = source_name
+                input_nodes_by_index[i] = source_name
+                input_outputs_by_index[i] = source_output
                 self.logger.info("    Input %s '%s' connected to %s", i, input_socket.name, input_node.name)
         self.logger.info("  Input nodes: %s", list(input_nodes.keys()))
         self.logger.info("  Input nodes by index: %s", list(input_nodes_by_index.keys()))
@@ -3571,6 +3832,15 @@ class MaterialXExporter:
             raise
         else:
             return node_name
+
+    def _source_ref(self, source_node, from_socket) -> tuple[str, str]:
+        """MaterialX ``(node, output)`` for a Blender output socket, honouring per-socket aliases."""
+        name = self.exported_nodes[source_node]
+        socket_name = getattr(from_socket, "name", "")
+        alias = getattr(self.builder, "output_aliases", {}).get((name, socket_name))
+        if alias is not None:
+            return alias
+        return name, mtlx_output_name(source_node, from_socket)
 
     def _export_unknown_node(self, node: bpy.types.Node) -> str:
         """Export an unknown node type as a placeholder and record it."""
