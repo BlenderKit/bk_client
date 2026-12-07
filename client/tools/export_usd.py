@@ -2106,7 +2106,10 @@ def export_to_usd(
         artifact(out_usd)
         primary = wrapper_usda
     progress(0.93, "Writing normal metadata")
-    _author_usd_normal_metadata(primary, normal_map_target)
+    try:
+        _author_usd_normal_metadata(primary, normal_map_target)
+    except Exception as exc:  # metadata is advisory; a stage USD rejects must not fail the import
+        log(f"usd-normal: skipped, could not author metadata on {os.path.basename(primary)}: {exc}")
     progress(0.99, "Exported USD")
     return primary
 

@@ -924,6 +924,162 @@ class ConstantManager:
         self.constant_counter = 0
 
 
+_MIX_TYPES = {"RGBA": "color3", "FLOAT": "float", "VECTOR": "vector3"}
+# Blender blend modes that are a MaterialX compositing node with the same formula (bg=A, fg=B).
+_MIX_COMPOSITE = {
+    "MIX": "mix",
+    "ADD": "plus",
+    "SUBTRACT": "minus",
+    "DIFFERENCE": "difference",
+    "SCREEN": "screen",
+    "OVERLAY": "overlay",
+    "DODGE": "dodge",
+    "BURN": "burn",
+}
+
+
+def _mix_value_text(value, mtlx_type: str) -> str:
+    if mtlx_type == "float":
+        if isinstance(value, (list, tuple)) or hasattr(value, "__len__"):
+            value = list(value)[0]
+        return f"{float(value):.6g}"
+    values = [float(v) for v in list(value)[:3]]
+    values += [values[-1] if values else 0.0] * (3 - len(values))
+    return ",".join(f"{v:.6g}" for v in values)
+
+
+def _map_mix(node, builder, input_nodes_by_index: dict) -> str | None:
+    """Build the MaterialX graph for one Blender Mix node (see ``NodeMapper.map_mix_enhanced``)."""
+    legacy = node.type == "MIX_RGB" or not hasattr(node, "data_type")
+    data_type = "RGBA" if legacy else node.data_type
+    mtlx_type = _MIX_TYPES.get(data_type, "color3")
+    if legacy:
+        blend = getattr(node, "blend_type", "MIX")
+        clamp = bool(getattr(node, "use_clamp", False))
+        ids = {"factor": "Fac", "a": "Color1", "b": "Color2"}
+        names_only = True
+    else:
+        blend = node.blend_type if data_type == "RGBA" else "MIX"
+        clamp = bool(getattr(node, "clamp_result", False)) and data_type == "RGBA"
+        suffix = {"RGBA": "Color", "FLOAT": "Float", "VECTOR": "Vector"}[data_type]
+        non_uniform = data_type == "VECTOR" and getattr(node, "factor_mode", "UNIFORM") == "NON_UNIFORM"
+        ids = {
+            "factor": "Factor_Vector" if non_uniform else "Factor_Float",
+            "a": f"A_{suffix}",
+            "b": f"B_{suffix}",
+        }
+        names_only = False
+    factor_type = "vector3" if ids["factor"] == "Factor_Vector" else "float"
+
+    sockets = {}
+    for index, socket in enumerate(node.inputs):
+        key = socket.name if names_only else socket.identifier
+        for role, wanted in ids.items():
+            if key == wanted and role not in sockets:
+                sockets[role] = (index, socket)
+
+    if any(role not in sockets for role in ids):
+        logger.warning("Mix node %s: sockets %s not found, exporting a plain mix", node.name, ids)
+        return None
+    tag = node.name
+    uid = iter(range(1000))
+
+    def feed(target: str, port: str, role: str, port_type: str) -> None:
+        index, socket = sockets[role]
+        source = _linked_source(builder, input_nodes_by_index, index)
+        if source is not None:
+            if source[2] and source[2] != port_type:
+                converted = builder.add_defined_node(
+                    f"ND_convert_{source[2]}_{port_type}", f"convert_{tag}_{next(uid)}"
+                )
+                if converted is not None:
+                    builder.nodes[converted].addInput("in", source[2])
+                    builder.connect_source(source, converted, "in")
+                    source = (converted, "out", port_type)
+            builder.connect_source(source, target, port)
+            return
+        value = getattr(socket, "default_value", 0.0)
+        if role == "factor" and getattr(node, "clamp_factor", True) and port_type == "float":
+            value = min(max(float(value), 0.0), 1.0)
+        builder.nodes[target].addInput(port, port_type).setValueString(_mix_value_text(value, port_type))
+
+    def op(category: str, inputs: dict, out_type: str = mtlx_type) -> str:
+        """``inputs`` maps port -> role name, node name, or ("value", text)."""
+        name = builder.add_node(category, f"{category}_{tag}_{next(uid)}", out_type)
+        for port, src in inputs.items():
+            if isinstance(src, tuple):
+                builder.nodes[name].addInput(port, mtlx_type).setValueString(src[1])
+            elif src in sockets:
+                feed(name, port, src, mtlx_type)
+            else:
+                builder.add_connection(src, "out", name, port)
+        return name
+
+    def one() -> tuple:
+        return ("value", _mix_value_text(1.0 if mtlx_type == "float" else (1.0, 1.0, 1.0), mtlx_type))
+
+    composite = _MIX_COMPOSITE.get(blend)
+    if composite is not None:
+        result = builder.add_node(composite, f"{composite}_{tag}", mtlx_type)
+        feed(result, "bg", "a", mtlx_type)
+        feed(result, "fg", "b", mtlx_type)
+        feed(result, "mix", "factor", factor_type)
+    else:
+        if blend == "MULTIPLY":
+            layer = op("multiply", {"in1": "a", "in2": "b"})
+        elif blend == "DIVIDE":
+            layer = op("divide", {"in1": "a", "in2": "b"})
+        elif blend == "DARKEN":
+            layer = op("min", {"in1": "a", "in2": "b"})
+        elif blend == "LIGHTEN":
+            layer = op("max", {"in1": "a", "in2": "b"})
+        elif blend == "EXCLUSION":
+            ab = op("multiply", {"in1": "a", "in2": "b"})
+            two_ab = op("multiply", {"in1": ab, "in2": ("value", _mix_value_text((2.0, 2.0, 2.0), mtlx_type))})
+            layer = op("subtract", {"in1": op("add", {"in1": "a", "in2": "b"}), "in2": two_ab})
+        elif blend == "LINEAR_LIGHT":
+            two_b = op("multiply", {"in1": "b", "in2": ("value", _mix_value_text((2.0, 2.0, 2.0), mtlx_type))})
+            layer = op("subtract", {"in1": op("add", {"in1": "a", "in2": two_b}), "in2": one()})
+        elif blend == "SOFT_LIGHT":
+            # Blender: (1 - A) * B * A + A * screen(A, B)
+            inv_a = op("subtract", {"in1": one(), "in2": "a"})
+            first = op("multiply", {"in1": op("multiply", {"in1": inv_a, "in2": "b"}), "in2": "a"})
+            screen = op("screen", {"fg": "b", "bg": "a"})
+            builder.nodes[screen].addInput("mix", "float").setValueString("1")
+            layer = op("add", {"in1": first, "in2": op("multiply", {"in1": "a", "in2": screen})})
+        elif blend in ("HUE", "SATURATION", "VALUE", "COLOR"):
+            hsv_a = op("rgbtohsv", {"in": "a"})
+            hsv_b = op("rgbtohsv", {"in": "b"})
+            take_b = {"HUE": (1,), "SATURATION": (2,), "VALUE": (3,), "COLOR": (1, 2)}[blend]
+            parts = {}
+            for channel in (1, 2, 3):
+                src = hsv_b if channel in take_b else hsv_a
+                parts[channel] = builder.add_node("extract", f"extract_{tag}_{next(uid)}", "float")
+                builder.nodes[parts[channel]].addInput("in", "color3").setNodeName(src)
+                builder.nodes[parts[channel]].addInput("index", "integer").setValueString(str(channel - 1))
+            combined = builder.add_node("combine3", f"combine3_{tag}_{next(uid)}", "color3")
+            for channel in (1, 2, 3):
+                builder.nodes[combined].addInput(f"in{channel}", "float").setNodeName(parts[channel])
+            layer = builder.add_node("hsvtorgb", f"hsvtorgb_{tag}_{next(uid)}", "color3")
+            builder.nodes[layer].addInput("in", "color3").setNodeName(combined)
+        else:
+            logger.warning("Mix blend mode %s is not supported; exporting it as Mix", blend)
+            layer = None
+        result = builder.add_node("mix", f"mix_{tag}", mtlx_type)
+        feed(result, "bg", "a", mtlx_type)
+        if layer is None:
+            feed(result, "fg", "b", mtlx_type)
+        else:
+            builder.add_connection(layer, "out", result, "fg")
+        feed(result, "mix", "factor", factor_type)
+
+    if clamp:
+        clamped = builder.add_node("clamp", f"clamp_{tag}", mtlx_type)
+        builder.add_connection(result, "out", clamped, "in")
+        return clamped
+    return result
+
+
 def map_node_with_schema_enhanced(
     node,
     builder,
@@ -1844,21 +2000,29 @@ class NodeMapper:
         node,
         builder: MaterialXBuilder,
         input_nodes: dict,  # noqa: ARG004
-        input_nodes_by_index: dict | None = None,  # noqa: ARG004
+        input_nodes_by_index: dict | None = None,
         blender_node=None,  # noqa: ARG004
         constant_manager=None,
         exported_nodes=None,
     ) -> str:
-        """Enhanced mix mapping with type-safe input creation."""
-        return map_node_with_schema_enhanced(
-            node,
-            builder,
-            NODE_SCHEMAS["MIX"],
-            "mix",
-            "color3",
-            constant_manager,
-            exported_nodes,
-        )
+        """Map Blender's Mix / legacy MixRGB node, honouring data type, blend mode and clamping.
+
+        Blender computes ``mix(A, blend(A, B), Factor)``. MaterialX's ``mix`` and
+        compositing nodes (``plus``, ``screen``...) take the base as ``bg`` and the
+        layer as ``fg``, so A maps to ``bg`` and B to ``fg``.
+        """
+        if input_nodes_by_index is None:
+            # Name lookup picks the first "A"/"B" socket, which is the float one on the
+            # modern Mix node; keep the old behaviour only for callers without indices.
+            return map_node_with_schema_enhanced(
+                node, builder, NODE_SCHEMAS["MIX"], "mix", "color3", constant_manager, exported_nodes
+            )
+        mapped = _map_mix(node, builder, input_nodes_by_index)
+        if mapped is None:
+            return map_node_with_schema_enhanced(
+                node, builder, NODE_SCHEMAS["MIX"], "mix", "color3", constant_manager, exported_nodes
+            )
+        return mapped
 
     @staticmethod
     def map_invert_enhanced(
@@ -3052,15 +3216,25 @@ class MaterialXExporter:
 
         self.logger.info("Exporting displacement from node: %s", disp_node.name)
 
-        # Read constant Midlevel and Scale inputs.
+        # Midlevel and Scale: constants, or (often inside node groups) wired to a group input
+        # or a node chain. A linked Scale must not fall back to 1.0: that over-displaces.
         midlevel = 0.0
         scale = 1.0
+        scale_mtlx = None
         mid_socket = disp_node.inputs.get("Midlevel")
-        if mid_socket is not None and not mid_socket.links:
-            midlevel = float(mid_socket.default_value)
+        if mid_socket is not None:
+            kind, payload, _ = self._resolve_input_source(mid_socket)
+            if kind == "value" and payload is not None:
+                midlevel = float(payload)
         scale_socket = disp_node.inputs.get("Scale")
-        if scale_socket is not None and not scale_socket.links:
-            scale = float(scale_socket.default_value)
+        if scale_socket is not None:
+            kind, payload, _ = self._resolve_input_source(scale_socket)
+            if kind == "value" and payload is not None:
+                scale = float(payload)
+            elif kind == "node":
+                if payload not in self.exported_nodes:
+                    self._export_node(payload)
+                scale_mtlx = self.exported_nodes.get(payload)
 
         height_socket = disp_node.inputs.get("Height")
 
@@ -3097,6 +3271,12 @@ class MaterialXExporter:
                 )
                 self.builder.add_connection(final_name, "out", subtract_name, "in1")
                 final_name = subtract_name
+
+            if scale_mtlx is not None:
+                scaled_name = self.builder.add_node("multiply", f"displacement_scale_{disp_node.name}", "float")
+                self.builder.add_connection(final_name, "out", scaled_name, "in1")
+                self.builder.add_connection(scale_mtlx, "out", scaled_name, "in2")
+                final_name = scaled_name
 
             # Expose the float displacement via a nodegraph output and connect the shader.
             self.builder.add_output("displacement", "float", final_name)
