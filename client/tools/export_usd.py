@@ -1030,54 +1030,51 @@ def _sanitize_meshes_for_usd_export() -> None:
     silently omits the ``indices`` array — making the UVs unusable in
     Maya (values count != loop count, no indices to gather from).
 
-    Round-tripping through ``object.convert(target='MESH')`` rebuilds
+    Re-baking each mesh with ``bpy.data.meshes.new_from_object`` rebuilds
     the mesh data block from the evaluated depsgraph, producing a clean
     CustomData layout that the exporter handles correctly.
 
     Also calls ``mesh.validate()`` + ``mesh.update()`` as belt-and-braces.
-    """
-    scene = bpy.context.scene
-    view_layer = bpy.context.view_layer
 
-    # Work on a stable snapshot of mesh objects.
-    mesh_objs = [o for o in scene.objects if o.type == "MESH" and o.data]
+    The bake uses the data API rather than ``bpy.ops.object.convert``: the
+    operator re-evaluates the scene and needs a select-all per object, which
+    made scenes with thousands of objects (e.g. 1600+ Geometry Nodes
+    instances) take tens of minutes. Everything is baked from one depsgraph
+    evaluation, then swapped in, and modifier-free users of the same mesh
+    keep sharing a single rebuilt mesh.
+    """
+    mesh_objs = [o for o in bpy.context.scene.objects if o.type == "MESH" and o.data and o.data.library is None]
     if not mesh_objs:
         return
 
-    # Deselect all, then convert each mesh individually to keep memory
-    # bounded and isolate failures.
-    with contextlib.suppress(Exception):
-        bpy.ops.object.select_all(action="DESELECT")
-
-    rebuilt = 0
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    shared: dict[int, Any] = {}  # mesh pointer -> rebuilt mesh, for modifier-free users
+    baked: list[tuple[Any, Any]] = []
     failed = 0
     for obj in mesh_objs:
         try:
-            # Skip linked / library data we can't convert.
-            if obj.data.library is not None:
-                continue
-            # convert() writes the evaluated result back into the mesh datablock. Instances sharing
-            # it would then re-apply their modifiers to already-modified geometry (a Bevel on 24
-            # linked duplicates grew exponentially until Blender exhausted RAM), so unshare first.
-            if obj.data.users > 1 and obj.modifiers:
-                obj.data = obj.data.copy()
-            # Select & activate just this object.
-            with contextlib.suppress(Exception):
-                bpy.ops.object.select_all(action="DESELECT")
-            obj.select_set(True)
-            view_layer.objects.active = obj
-            # Re-bake the mesh from the evaluated depsgraph.
-            bpy.ops.object.convert(target="MESH")
-            mesh = obj.data
-            mesh.validate(verbose=False)
-            mesh.update()
-            rebuilt += 1
+            key = None if obj.modifiers else obj.data.as_pointer()
+            mesh = shared.get(key) if key is not None else None
+            if mesh is None:
+                # Baking each object from its own evaluated result also unshares instances whose
+                # modifiers would otherwise be re-applied to already-modified geometry.
+                mesh = bpy.data.meshes.new_from_object(
+                    obj.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph
+                )
+                mesh.validate(verbose=False)
+                mesh.update()
+                if key is not None:
+                    shared[key] = mesh
+            baked.append((obj, mesh))
         except Exception as exc:
             failed += 1
-            log(f"sanitize: convert failed for {obj.name!r}: {exc}")
+            log(f"sanitize: bake failed for {obj.name!r}: {exc}")
 
-    with contextlib.suppress(Exception):
-        bpy.ops.object.select_all(action="DESELECT")
+    # Swap only after every bake so all of them came from the same evaluation.
+    for obj, mesh in baked:
+        obj.data = mesh
+        obj.modifiers.clear()
+    rebuilt = len({mesh.as_pointer() for _, mesh in baked})
 
     log(f"sanitize: rebuilt {rebuilt} mesh(es), {failed} failed")
 
