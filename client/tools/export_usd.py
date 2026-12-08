@@ -45,7 +45,7 @@ from typing import Any
 
 import bpy  # type: ignore[import-not-found]
 
-EXPORT_FORMAT_VERSION = 3
+EXPORT_FORMAT_VERSION = 4
 """Version of the exported USD layout, written next to it in ``<stem>.export.json``.
 
 Bump it when an export change means cached exports must be redone; callers
@@ -56,6 +56,8 @@ new export (the Client reuses any existing output file).
   instead of being collapsed to their dominant material.
 - 3: material prims are matched to the crate's real names (``01`` -> ``_01``)
   so numbered materials no longer collide, plus procedural MaterialX nodes.
+- 4: curve/text objects are exported as the mesh Blender renders instead of
+  ``BasisCurves`` whose radius became metre-wide ribbons.
 """
 
 
@@ -1077,6 +1079,89 @@ def _sanitize_meshes_for_usd_export() -> None:
     rebuilt = len({mesh.as_pointer() for _, mesh in baked})
 
     log(f"sanitize: rebuilt {rebuilt} mesh(es), {failed} failed")
+
+
+_CURVE_OBJECT_TYPES = {"CURVE", "FONT", "SURFACE"}
+
+
+def _convert_curves_to_meshes() -> list:
+    """Replace curve, text and surface objects with the mesh Blender renders.
+
+    ``wm.usd_export`` writes a curve object as ``BasisCurves`` and ignores its
+    bevel/extrude: the per-point radius (usually 1.0) becomes a 2 m width, so a
+    3 mm beveled trim renders as a huge ribbon in Houdini/Maya, and each curve
+    is written twice. Baking to a mesh exports exactly what Blender shows; a
+    curve that renders nothing (no bevel, extrude or fill) is removed.
+
+    Run before the material split so the new meshes get the same per-material
+    split and UV fixes as every other mesh. The source curves are hidden (so the
+    visible-only export skips them) but kept, because Curve, Shrinkwrap or other
+    modifiers may still follow them until
+    :func:`_sanitize_meshes_for_usd_export` bakes those; pass the returned list
+    to :func:`_remove_objects` afterwards.
+    """
+    curves = [o for o in bpy.context.scene.objects if o.type in _CURVE_OBJECT_TYPES and o.library is None]
+    if not curves:
+        return []
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    baked = []
+    for obj in curves:
+        try:
+            mesh = bpy.data.meshes.new_from_object(obj.evaluated_get(depsgraph), depsgraph=depsgraph)
+        except Exception as exc:
+            log(f"curves: bake failed for {obj.name!r}: {exc}")
+            mesh = None
+        baked.append((obj, mesh))
+
+    converted = removed = 0
+    for obj, mesh in baked:
+        name = obj.name
+        children = list(obj.children)
+        replacement = None
+        if mesh is not None and len(mesh.polygons):
+            obj.name = name + "__curve"
+            replacement = bpy.data.objects.new(name, mesh)
+            for collection in obj.users_collection:
+                collection.objects.link(replacement)
+            replacement.parent = obj.parent
+            replacement.parent_type = obj.parent_type
+            replacement.parent_bone = obj.parent_bone
+            replacement.matrix_parent_inverse = obj.matrix_parent_inverse.copy()
+            replacement.matrix_basis = obj.matrix_basis.copy()
+            replacement.hide_render = obj.hide_render
+            replacement.hide_viewport = obj.hide_viewport
+            replacement.hide_set(obj.hide_get())
+            for index, slot in enumerate(obj.material_slots):
+                if slot.link == "OBJECT" and index < len(replacement.material_slots):
+                    replacement.material_slots[index].link = "OBJECT"
+                    replacement.material_slots[index].material = slot.material
+            converted += 1
+        elif mesh is not None:
+            bpy.data.meshes.remove(mesh)
+        # Children keep their world placement: the replacement has the same transform, and
+        # without one they are re-parented to the curve's parent at their current world matrix.
+        for child in children:
+            world = child.matrix_world.copy()
+            if replacement is not None:
+                inverse = child.matrix_parent_inverse.copy()
+                child.parent = replacement
+                child.matrix_parent_inverse = inverse
+            else:
+                child.parent = obj.parent
+                child.matrix_world = world
+        if replacement is None:
+            removed += 1
+        obj.hide_set(True)
+        obj.hide_render = True
+    log(f"curves: {converted} converted to mesh, {removed} with no geometry dropped")
+    return [obj for obj, _ in baked]
+
+
+def _remove_objects(objects: list) -> None:
+    """Delete *objects* (e.g. the hidden source curves) from the file."""
+    for obj in objects:
+        with contextlib.suppress(ReferenceError, RuntimeError):
+            bpy.data.objects.remove(obj)
 
 
 # ---------------------------------------------------------------------------
@@ -2240,6 +2325,9 @@ def export_to_usd(
     # Overwriting the original download would re-encode it with this (newer)
     # Blender and break re-imports in older Blender versions of the addon.
 
+    status("Converting curves to meshes")
+    curve_sources = _convert_curves_to_meshes()
+
     status("Splitting multi-material meshes")
     _split_meshes_by_material()
     progress(0.62, "Split materials")
@@ -2258,6 +2346,7 @@ def export_to_usd(
 
     status("Sanitizing meshes for USD export")
     _sanitize_meshes_for_usd_export()
+    _remove_objects(curve_sources)
     progress(0.68, "Sanitized meshes")
 
     status("Generating USD")
