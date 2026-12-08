@@ -45,7 +45,7 @@ from typing import Any
 
 import bpy  # type: ignore[import-not-found]
 
-EXPORT_FORMAT_VERSION = 2
+EXPORT_FORMAT_VERSION = 3
 """Version of the exported USD layout, written next to it in ``<stem>.export.json``.
 
 Bump it when an export change means cached exports must be redone; callers
@@ -54,6 +54,8 @@ new export (the Client reuses any existing output file).
 
 - 2: rigged multi-material meshes keep every material as a ``GeomSubset``
   instead of being collapsed to their dominant material.
+- 3: material prims are matched to the crate's real names (``01`` -> ``_01``)
+  so numbered materials no longer collide, plus procedural MaterialX nodes.
 """
 
 
@@ -1877,14 +1879,44 @@ _SURFACEMATERIAL_RE = re.compile(r'<surfacematerial\s+name="([^"]+)"')
 
 
 def _usd_safe_name(name: str) -> str:
-    """Replicate Blender's USD prim-name sanitisation for a material.
+    """Sanitise *name* into a valid USD prim name the way Blender does.
 
     Any character outside ``[A-Za-z0-9_]`` becomes ``_`` and a leading digit
-    is replaced with ``_`` — matching how Blender names each material prim
-    under ``/root/_materials`` (e.g. ``steam.003`` -> ``steam_003``).
+    gets a ``_`` *prepended* (``steam.003`` -> ``steam_003``, ``01`` -> ``_01``).
+    Replacing the digit instead would collapse ``01`` and ``11`` onto the same
+    ``_1`` prim and make the wrapper layer unopenable.
     """
+    out = "".join(ch if ch in _VALID_USD_NAME else "_" for ch in name)
+    if not out:
+        return "_"
+    return "_" + out if out[0].isdigit() else out
+
+
+def _legacy_usd_safe_name(name: str) -> str:
+    """Older Blender naming: a leading digit is *replaced* by ``_``."""
     out = [ch if (ch in _VALID_USD_NAME and not (i == 0 and ch.isdigit())) else "_" for i, ch in enumerate(name)]
     return "".join(out) or "_"
+
+
+def _crate_material_prims(crate_path: str) -> set[str] | None:
+    """Names of the material prims under ``/root/_materials`` in *crate_path*.
+
+    Returns ``None`` when the crate cannot be inspected (no ``pxr``, open
+    failure), so callers fall back to predicting Blender's naming.
+    """
+    try:
+        from pxr import Usd  # type: ignore[import-not-found]
+
+        stage = Usd.Stage.Open(crate_path, Usd.Stage.LoadNone)
+    except Exception as exc:  # optional introspection only
+        log(f"mtlx-ref: cannot inspect {os.path.basename(crate_path)} ({exc}); predicting prim names")
+        return None
+    if not stage:
+        return None
+    scope = stage.GetPrimAtPath("/root/_materials")
+    if not scope:
+        return set()
+    return {child.GetName() for child in scope.GetChildren()}
 
 
 def _read_mtlx_material_name(mtlx_path: str) -> str | None:
@@ -1912,7 +1944,9 @@ def write_mtlx_reference_layer(layer_path: str, geom_rel: str, mapping: dict) ->
     Returns the number of materials wired.
     """
     out_dir = os.path.dirname(os.path.abspath(layer_path)) or "."
+    real_prims = _crate_material_prims(os.path.join(out_dir, geom_rel))
     body: list[str] = []
+    used: set[str] = set()
     wired = 0
     for entry in mapping.get("materials", []):
         if not entry.get("success"):
@@ -1924,8 +1958,23 @@ def write_mtlx_reference_layer(layer_path: str, geom_rel: str, mapping: dict) ->
         if not surf:
             log(f"mtlx-ref: no <surfacematerial> in {mtlx_rel}; skipping")
             continue
-        surf_path = _usd_safe_name(surf)
-        prim = _usd_safe_name(entry.get("name", ""))
+        # usdMtlx names the prim with TfMakeValidIdentifier (digit replaced).
+        surf_path = _legacy_usd_safe_name(surf)
+        name = entry.get("name", "")
+        candidates = [_usd_safe_name(name), _legacy_usd_safe_name(name)]
+        if real_prims is None:
+            prim = candidates[0]
+        else:
+            prim = next((c for c in candidates if c in real_prims), "")
+            if not prim:
+                log(f"mtlx-ref: no material prim for {name!r} in the crate; skipping")
+                continue
+        if prim in used:
+            # Two materials mapping to one prim would make the layer unopenable
+            # ("Duplicate prim"); keep the first and leave the crate's own one.
+            log(f"mtlx-ref: prim {prim!r} already wired; skipping {name!r}")
+            continue
+        used.add(prim)
         body.append(f'        over "{prim}" (')
         body.append(f"            prepend references = @./{mtlx_rel}@</MaterialX/Materials/{surf_path}>")
         body.append("        )")
