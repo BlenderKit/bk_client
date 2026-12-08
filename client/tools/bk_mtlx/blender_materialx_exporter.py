@@ -1378,10 +1378,15 @@ def map_node_with_schema_enhanced(
                                         break
                             break
 
+                # Prefer the output _export_node resolved for this socket: it sees through reroutes
+                # and node groups, where the direct-link search above finds nothing.
+                resolved = getattr(builder, "input_outputs_by_index", {}).get(_socket_index(node, blender_input))
+                if resolved and resolved != "out":
+                    output_name = resolved
                 # Get the correct output name using robust mapping.
                 # Fall back to "out" if the source type/output isn't explicitly mapped,
                 # so an unmapped source node can't crash the whole export.
-                if source_node_type and source_output_name:
+                elif source_node_type and source_output_name:
                     try:
                         output_name = get_node_output_name_robust(source_node_type, source_output_name)
                     except ValueError:
@@ -3433,10 +3438,50 @@ class MaterialXExporter:
         return result
 
     def _find_principled_bsdf_node(self) -> bpy.types.Node | None:
-        """Find the Principled BSDF node in the material."""
+        """Find the Principled BSDF that actually drives the output's Surface.
+
+        MaterialX gets one surface shader, so Mix/Add Shader trees are reduced to their dominant
+        Principled branch; only when the output reaches none is any Principled in the tree used.
+        """
+        output = self._find_material_output_node()
+        if output is not None:
+            found = self._principled_feeding(output.inputs.get("Surface"))
+            if found is not None:
+                return found
         for node in self.material.node_tree.nodes:
             if node.type == "BSDF_PRINCIPLED":
                 return node
+        return None
+
+    def _principled_feeding(self, socket, depth: int = 0):
+        if socket is None or depth > 64:
+            return None
+        kind, node, _from = self._resolve_input_source(socket)
+        if kind != "node":
+            return None
+        if node.type == "BSDF_PRINCIPLED":
+            return node
+        if node.type == "MIX_SHADER":
+            fac_kind, fac_value, _ = self._resolve_input_source(node.inputs[0])
+            first, second = node.inputs[1], node.inputs[2]
+            # Constant factor: take the heavier side. A driven factor (Fresnel/Layer Weight rims,
+            # masks) is small where the surface faces the viewer, so the first shader dominates.
+            order = (second, first) if fac_kind == "value" and float(fac_value or 0.0) > 0.5 else (first, second)
+            for branch in order:
+                found = self._principled_feeding(branch, depth + 1)
+                if found is not None:
+                    self.logger.warning(
+                        "Mix Shader '%s' reduced to Principled '%s'; MaterialX export has one surface shader",
+                        node.name,
+                        found.name,
+                    )
+                    return found
+            return None
+        if node.type == "ADD_SHADER":
+            for branch in node.inputs:
+                found = self._principled_feeding(branch, depth + 1)
+                if found is not None:
+                    return found
         return None
 
     def _find_material_output_node(self) -> bpy.types.Node | None:
