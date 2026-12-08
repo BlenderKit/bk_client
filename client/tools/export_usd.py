@@ -45,7 +45,7 @@ from typing import Any
 
 import bpy  # type: ignore[import-not-found]
 
-EXPORT_FORMAT_VERSION = 2
+EXPORT_FORMAT_VERSION = 4
 """Version of the exported USD layout, written next to it in ``<stem>.export.json``.
 
 Bump it when an export change means cached exports must be redone; callers
@@ -54,6 +54,10 @@ new export (the Client reuses any existing output file).
 
 - 2: rigged multi-material meshes keep every material as a ``GeomSubset``
   instead of being collapsed to their dominant material.
+- 3: material prims are matched to the crate's real names (``01`` -> ``_01``)
+  so numbered materials no longer collide, plus procedural MaterialX nodes.
+- 4: curve/text objects are exported as the mesh Blender renders instead of
+  ``BasisCurves`` whose radius became metre-wide ribbons.
 """
 
 
@@ -414,8 +418,162 @@ def _ungroup_all(node_tree: bpy.types.NodeTree, owner: bpy.types.ID) -> int:
     return expanded
 
 
+def _socket_by_identifier(sockets, identifier: str):
+    """Find a socket by its unique identifier (names repeat, e.g. Mix's float/vector/color "A")."""
+    return next((sock for sock in sockets if sock.identifier == identifier), None)
+
+
+def _assign_default(socket, value) -> None:
+    """Set ``socket.default_value`` from a value of another socket type, converting like Blender's implicit casts."""
+    if socket is None or not hasattr(socket, "default_value") or value is None:
+        return
+    target = socket.default_value
+    try:
+        values = list(value)
+    except TypeError:
+        values = None
+    try:
+        target_len = len(target)
+    except TypeError:
+        target_len = None
+    with contextlib.suppress(Exception):
+        if target_len is None:
+            socket.default_value = sum(values[:3]) / max(len(values[:3]), 1) if values is not None else value
+        elif values is None:
+            socket.default_value = [float(value)] * min(target_len, 3) + [1.0] * (target_len - 3)
+        else:
+            padded = values[:target_len] + [1.0] * (target_len - len(values))
+            socket.default_value = padded
+
+
+def _plain_value(value):
+    """Detach a socket value from Blender memory (arrays stay bound to their socket and die with its node)."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    try:
+        return tuple(value)
+    except TypeError:
+        return value
+
+
+def _set_constant(tree, socket, value, depth: int = 0) -> None:
+    """Give ``socket`` a constant; a Reroute holds no value, so pass the constant on to what it feeds."""
+    if socket.node.type != "REROUTE":
+        _assign_default(socket, value)
+        return
+    if depth > 64:
+        return
+    for link in list(socket.node.outputs[0].links):
+        to_socket = link.to_socket
+        tree.links.remove(link)
+        _set_constant(tree, to_socket, value, depth + 1)
+
+
+def _copy_color_ramp(src, dst) -> None:
+    for attr in ("color_mode", "interpolation", "hue_interpolation"):
+        with contextlib.suppress(Exception):
+            setattr(dst, attr, getattr(src, attr))
+    elements = list(src.elements)
+    while len(dst.elements) > 1:
+        dst.elements.remove(dst.elements[-1])
+    dst.elements[0].position = elements[0].position
+    dst.elements[0].color = elements[0].color
+    for element in elements[1:]:
+        dst.elements.new(element.position).color = element.color
+
+
+def _copy_curve_mapping(src, dst) -> None:
+    for attr in (
+        "use_clip",
+        "clip_min_x",
+        "clip_min_y",
+        "clip_max_x",
+        "clip_max_y",
+        "extend",
+        "tone",
+        "black_level",
+        "white_level",
+    ):
+        with contextlib.suppress(Exception):
+            setattr(dst, attr, getattr(src, attr))
+    for src_curve, dst_curve in zip(src.curves, dst.curves, strict=False):
+        points = list(src_curve.points)
+        while len(dst_curve.points) > 2:
+            dst_curve.points.remove(dst_curve.points[-1])
+        for dst_point, src_point in zip(dst_curve.points, points[:2], strict=False):
+            dst_point.location = src_point.location
+            dst_point.handle_type = src_point.handle_type
+        for src_point in points[2:]:
+            dst_curve.points.new(*src_point.location).handle_type = src_point.handle_type
+    with contextlib.suppress(Exception):
+        dst.update()
+
+
+def _same_value(a, b) -> bool:
+    try:
+        return a == b or tuple(a) == tuple(b)
+    except TypeError:
+        return False
+
+
+def _copy_node_state(src, dst) -> None:
+    """Copy a node's settings, owned ramp/curve data and every input value onto a fresh node of the same type.
+
+    Every write makes Blender re-validate the whole tree, which gets slow once flattened trees reach
+    thousands of nodes, so only values that differ from the fresh node's defaults are written.
+    """
+    for attr in ("hide", "mute"):
+        if getattr(src, attr) != getattr(dst, attr):
+            with contextlib.suppress(Exception):
+                setattr(dst, attr, getattr(src, attr))
+    for prop in src.bl_rna.properties:
+        if prop.is_readonly or prop.identifier in _NODE_COPY_SKIP:
+            continue
+        value = getattr(src, prop.identifier, None)
+        if _same_value(value, getattr(dst, prop.identifier, None)):
+            continue
+        with contextlib.suppress(Exception):
+            setattr(dst, prop.identifier, value)
+    if getattr(src, "color_ramp", None) is not None and getattr(dst, "color_ramp", None) is not None:
+        _copy_color_ramp(src.color_ramp, dst.color_ramp)
+    if getattr(src, "mapping", None) is not None and getattr(dst, "mapping", None) is not None:
+        _copy_curve_mapping(src.mapping, dst.mapping)
+    # Data-type/mode properties set above decide the socket layout, so match sockets afterwards.
+    for src_socket in src.inputs:
+        if src_socket.is_linked or not hasattr(src_socket, "default_value"):
+            continue
+        dst_socket = _socket_by_identifier(dst.inputs, src_socket.identifier)
+        if dst_socket is None or _same_value(src_socket.default_value, dst_socket.default_value):
+            continue
+        with contextlib.suppress(Exception):
+            dst_socket.default_value = src_socket.default_value
+
+
+_NODE_COPY_SKIP = frozenset(
+    {
+        "rna_type",
+        "name",
+        "parent",
+        "select",
+        "location",
+        "location_absolute",
+        "width",
+        "height",
+        "label",
+        "show_options",
+        "show_preview",
+        "show_texture",
+        "use_custom_color",
+        "color",
+    }
+)
+
+
 def _manual_inline(parent_tree: bpy.types.NodeTree, group_node: bpy.types.Node) -> bool:
-    """Fallback manual inlining if the group_ungroup operator fails (e.g. on complex node groups with reroutes).
+    """Inline a node group by hand (``node.group_ungroup`` needs a node editor, which background Blender lacks).
+
+    Copies every inner node with its settings, input values and ramp/curve data, then rewires by socket
+    identifier so duplicate socket names (Mix "A"/"B", Map Range "From Min"...) land on the right socket.
 
     Args:
         parent_tree: The node tree into which the group should be inlined.
@@ -430,39 +588,62 @@ def _manual_inline(parent_tree: bpy.types.NodeTree, group_node: bpy.types.Node) 
             return False
         copies = {}
         for n in inner.nodes:
-            if n.bl_idname in ("NodeGroupInput", "NodeGroupOutput"):
+            if n.bl_idname in ("NodeGroupInput", "NodeGroupOutput", "NodeFrame"):
                 continue
             new = parent_tree.nodes.new(n.bl_idname)
-            for attr in ("label", "location", "width", "height"):
-                with contextlib.suppress(Exception):
-                    setattr(new, attr, getattr(n, attr))
-            for prop in n.bl_rna.properties:
-                if prop.is_readonly or prop.identifier in ("rna_type", "name"):
-                    continue
-                with contextlib.suppress(Exception):
-                    setattr(new, prop.identifier, getattr(n, prop.identifier))
+            _copy_node_state(n, new)
             copies[n] = new
 
+        def external_source(identifier):
+            """(linked source socket, default value) feeding the group node's input ``identifier``."""
+            ext = _socket_by_identifier(group_node.inputs, identifier)
+            if ext is None:
+                return None, None
+            if ext.is_linked:
+                return ext.links[0].from_socket, None
+            return None, _plain_value(getattr(ext, "default_value", None))
+
+        constants = []  # (socket, value): applied once every link exists, so reroutes can forward them
         for lnk in inner.links:
+            if not lnk.is_valid or lnk.is_muted:
+                continue
             fn, fs = lnk.from_node, lnk.from_socket
             tn, ts = lnk.to_node, lnk.to_socket
+            if fn.bl_idname == "NodeFrame" or tn.bl_idname == "NodeFrame":
+                continue
+            if tn.bl_idname == "NodeGroupOutput":
+                ext_out = _socket_by_identifier(group_node.outputs, ts.identifier)
+                if ext_out is None:
+                    continue
+                if fn.bl_idname == "NodeGroupInput":  # pass-through: group input straight to group output
+                    source, value = external_source(fs.identifier)
+                else:
+                    source, value = _socket_by_identifier(copies[fn].outputs, fs.identifier), None
+                for ext_link in list(ext_out.links):
+                    if source is not None:
+                        parent_tree.links.new(source, ext_link.to_socket)
+                    else:
+                        to_socket = ext_link.to_socket
+                        parent_tree.links.remove(ext_link)
+                        constants.append((to_socket, value))
+                continue
+            target = _socket_by_identifier(copies[tn].inputs, ts.identifier)
+            if target is None:
+                continue
             if fn.bl_idname == "NodeGroupInput":
-                ext = group_node.inputs.get(fs.name)
-                if ext and ext.is_linked:
-                    parent_tree.links.new(ext.links[0].from_socket, copies[tn].inputs[ts.name])
-                elif ext is not None:
-                    with contextlib.suppress(Exception):
-                        copies[tn].inputs[ts.name].default_value = ext.default_value
-
-            elif tn.bl_idname == "NodeGroupOutput":
-                ext = group_node.outputs.get(ts.name)
-                if ext:
-                    for ext_link in list(ext.links):
-                        parent_tree.links.new(copies[fn].outputs[fs.name], ext_link.to_socket)
+                source, value = external_source(fs.identifier)
+                if source is not None:
+                    parent_tree.links.new(source, target)
+                else:
+                    constants.append((target, value))
             else:
-                parent_tree.links.new(copies[fn].outputs[fs.name], copies[tn].inputs[ts.name])
+                source = _socket_by_identifier(copies[fn].outputs, fs.identifier)
+                if source is not None:
+                    parent_tree.links.new(source, target)
 
         parent_tree.nodes.remove(group_node)
+        for socket, value in constants:
+            _set_constant(parent_tree, socket, value)
         return True
     except Exception as exc:
         log(f"flatten: manual inline failed: {exc}")
@@ -851,56 +1032,136 @@ def _sanitize_meshes_for_usd_export() -> None:
     silently omits the ``indices`` array — making the UVs unusable in
     Maya (values count != loop count, no indices to gather from).
 
-    Round-tripping through ``object.convert(target='MESH')`` rebuilds
+    Re-baking each mesh with ``bpy.data.meshes.new_from_object`` rebuilds
     the mesh data block from the evaluated depsgraph, producing a clean
     CustomData layout that the exporter handles correctly.
 
     Also calls ``mesh.validate()`` + ``mesh.update()`` as belt-and-braces.
-    """
-    scene = bpy.context.scene
-    view_layer = bpy.context.view_layer
 
-    # Work on a stable snapshot of mesh objects.
-    mesh_objs = [o for o in scene.objects if o.type == "MESH" and o.data]
+    The bake uses the data API rather than ``bpy.ops.object.convert``: the
+    operator re-evaluates the scene and needs a select-all per object, which
+    made scenes with thousands of objects (e.g. 1600+ Geometry Nodes
+    instances) take tens of minutes. Everything is baked from one depsgraph
+    evaluation, then swapped in, and modifier-free users of the same mesh
+    keep sharing a single rebuilt mesh.
+    """
+    mesh_objs = [o for o in bpy.context.scene.objects if o.type == "MESH" and o.data and o.data.library is None]
     if not mesh_objs:
         return
 
-    # Deselect all, then convert each mesh individually to keep memory
-    # bounded and isolate failures.
-    with contextlib.suppress(Exception):
-        bpy.ops.object.select_all(action="DESELECT")
-
-    rebuilt = 0
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    shared: dict[int, Any] = {}  # mesh pointer -> rebuilt mesh, for modifier-free users
+    baked: list[tuple[Any, Any]] = []
     failed = 0
     for obj in mesh_objs:
         try:
-            # Skip linked / library data we can't convert.
-            if obj.data.library is not None:
-                continue
-            # convert() writes the evaluated result back into the mesh datablock. Instances sharing
-            # it would then re-apply their modifiers to already-modified geometry (a Bevel on 24
-            # linked duplicates grew exponentially until Blender exhausted RAM), so unshare first.
-            if obj.data.users > 1 and obj.modifiers:
-                obj.data = obj.data.copy()
-            # Select & activate just this object.
-            with contextlib.suppress(Exception):
-                bpy.ops.object.select_all(action="DESELECT")
-            obj.select_set(True)
-            view_layer.objects.active = obj
-            # Re-bake the mesh from the evaluated depsgraph.
-            bpy.ops.object.convert(target="MESH")
-            mesh = obj.data
-            mesh.validate(verbose=False)
-            mesh.update()
-            rebuilt += 1
+            key = None if obj.modifiers else obj.data.as_pointer()
+            mesh = shared.get(key) if key is not None else None
+            if mesh is None:
+                # Baking each object from its own evaluated result also unshares instances whose
+                # modifiers would otherwise be re-applied to already-modified geometry.
+                mesh = bpy.data.meshes.new_from_object(
+                    obj.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph
+                )
+                mesh.validate(verbose=False)
+                mesh.update()
+                if key is not None:
+                    shared[key] = mesh
+            baked.append((obj, mesh))
         except Exception as exc:
             failed += 1
-            log(f"sanitize: convert failed for {obj.name!r}: {exc}")
+            log(f"sanitize: bake failed for {obj.name!r}: {exc}")
 
-    with contextlib.suppress(Exception):
-        bpy.ops.object.select_all(action="DESELECT")
+    # Swap only after every bake so all of them came from the same evaluation.
+    for obj, mesh in baked:
+        obj.data = mesh
+        obj.modifiers.clear()
+    rebuilt = len({mesh.as_pointer() for _, mesh in baked})
 
     log(f"sanitize: rebuilt {rebuilt} mesh(es), {failed} failed")
+
+
+_CURVE_OBJECT_TYPES = {"CURVE", "FONT", "SURFACE"}
+
+
+def _convert_curves_to_meshes() -> list:
+    """Replace curve, text and surface objects with the mesh Blender renders.
+
+    ``wm.usd_export`` writes a curve object as ``BasisCurves`` and ignores its
+    bevel/extrude: the per-point radius (usually 1.0) becomes a 2 m width, so a
+    3 mm beveled trim renders as a huge ribbon in Houdini/Maya, and each curve
+    is written twice. Baking to a mesh exports exactly what Blender shows; a
+    curve that renders nothing (no bevel, extrude or fill) is removed.
+
+    Run before the material split so the new meshes get the same per-material
+    split and UV fixes as every other mesh. The source curves are hidden (so the
+    visible-only export skips them) but kept, because Curve, Shrinkwrap or other
+    modifiers may still follow them until
+    :func:`_sanitize_meshes_for_usd_export` bakes those; pass the returned list
+    to :func:`_remove_objects` afterwards.
+    """
+    curves = [o for o in bpy.context.scene.objects if o.type in _CURVE_OBJECT_TYPES and o.library is None]
+    if not curves:
+        return []
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    baked = []
+    for obj in curves:
+        try:
+            mesh = bpy.data.meshes.new_from_object(obj.evaluated_get(depsgraph), depsgraph=depsgraph)
+        except Exception as exc:
+            log(f"curves: bake failed for {obj.name!r}: {exc}")
+            mesh = None
+        baked.append((obj, mesh))
+
+    converted = removed = 0
+    for obj, mesh in baked:
+        name = obj.name
+        children = list(obj.children)
+        replacement = None
+        if mesh is not None and len(mesh.polygons):
+            obj.name = name + "__curve"
+            replacement = bpy.data.objects.new(name, mesh)
+            for collection in obj.users_collection:
+                collection.objects.link(replacement)
+            replacement.parent = obj.parent
+            replacement.parent_type = obj.parent_type
+            replacement.parent_bone = obj.parent_bone
+            replacement.matrix_parent_inverse = obj.matrix_parent_inverse.copy()
+            replacement.matrix_basis = obj.matrix_basis.copy()
+            replacement.hide_render = obj.hide_render
+            replacement.hide_viewport = obj.hide_viewport
+            replacement.hide_set(obj.hide_get())
+            for index, slot in enumerate(obj.material_slots):
+                if slot.link == "OBJECT" and index < len(replacement.material_slots):
+                    replacement.material_slots[index].link = "OBJECT"
+                    replacement.material_slots[index].material = slot.material
+            converted += 1
+        elif mesh is not None:
+            bpy.data.meshes.remove(mesh)
+        # Children keep their world placement: the replacement has the same transform, and
+        # without one they are re-parented to the curve's parent at their current world matrix.
+        for child in children:
+            world = child.matrix_world.copy()
+            if replacement is not None:
+                inverse = child.matrix_parent_inverse.copy()
+                child.parent = replacement
+                child.matrix_parent_inverse = inverse
+            else:
+                child.parent = obj.parent
+                child.matrix_world = world
+        if replacement is None:
+            removed += 1
+        obj.hide_set(True)
+        obj.hide_render = True
+    log(f"curves: {converted} converted to mesh, {removed} with no geometry dropped")
+    return [obj for obj, _ in baked]
+
+
+def _remove_objects(objects: list) -> None:
+    """Delete *objects* (e.g. the hidden source curves) from the file."""
+    for obj in objects:
+        with contextlib.suppress(ReferenceError, RuntimeError):
+            bpy.data.objects.remove(obj)
 
 
 # ---------------------------------------------------------------------------
@@ -1700,14 +1961,44 @@ _SURFACEMATERIAL_RE = re.compile(r'<surfacematerial\s+name="([^"]+)"')
 
 
 def _usd_safe_name(name: str) -> str:
-    """Replicate Blender's USD prim-name sanitisation for a material.
+    """Sanitise *name* into a valid USD prim name the way Blender does.
 
     Any character outside ``[A-Za-z0-9_]`` becomes ``_`` and a leading digit
-    is replaced with ``_`` — matching how Blender names each material prim
-    under ``/root/_materials`` (e.g. ``steam.003`` -> ``steam_003``).
+    gets a ``_`` *prepended* (``steam.003`` -> ``steam_003``, ``01`` -> ``_01``).
+    Replacing the digit instead would collapse ``01`` and ``11`` onto the same
+    ``_1`` prim and make the wrapper layer unopenable.
     """
+    out = "".join(ch if ch in _VALID_USD_NAME else "_" for ch in name)
+    if not out:
+        return "_"
+    return "_" + out if out[0].isdigit() else out
+
+
+def _legacy_usd_safe_name(name: str) -> str:
+    """Older Blender naming: a leading digit is *replaced* by ``_``."""
     out = [ch if (ch in _VALID_USD_NAME and not (i == 0 and ch.isdigit())) else "_" for i, ch in enumerate(name)]
     return "".join(out) or "_"
+
+
+def _crate_material_prims(crate_path: str) -> set[str] | None:
+    """Names of the material prims under ``/root/_materials`` in *crate_path*.
+
+    Returns ``None`` when the crate cannot be inspected (no ``pxr``, open
+    failure), so callers fall back to predicting Blender's naming.
+    """
+    try:
+        from pxr import Usd  # type: ignore[import-not-found]
+
+        stage = Usd.Stage.Open(crate_path, Usd.Stage.LoadNone)
+    except Exception as exc:  # optional introspection only
+        log(f"mtlx-ref: cannot inspect {os.path.basename(crate_path)} ({exc}); predicting prim names")
+        return None
+    if not stage:
+        return None
+    scope = stage.GetPrimAtPath("/root/_materials")
+    if not scope:
+        return set()
+    return {child.GetName() for child in scope.GetChildren()}
 
 
 def _read_mtlx_material_name(mtlx_path: str) -> str | None:
@@ -1735,7 +2026,9 @@ def write_mtlx_reference_layer(layer_path: str, geom_rel: str, mapping: dict) ->
     Returns the number of materials wired.
     """
     out_dir = os.path.dirname(os.path.abspath(layer_path)) or "."
+    real_prims = _crate_material_prims(os.path.join(out_dir, geom_rel))
     body: list[str] = []
+    used: set[str] = set()
     wired = 0
     for entry in mapping.get("materials", []):
         if not entry.get("success"):
@@ -1747,8 +2040,23 @@ def write_mtlx_reference_layer(layer_path: str, geom_rel: str, mapping: dict) ->
         if not surf:
             log(f"mtlx-ref: no <surfacematerial> in {mtlx_rel}; skipping")
             continue
-        surf_path = _usd_safe_name(surf)
-        prim = _usd_safe_name(entry.get("name", ""))
+        # usdMtlx names the prim with TfMakeValidIdentifier (digit replaced).
+        surf_path = _legacy_usd_safe_name(surf)
+        name = entry.get("name", "")
+        candidates = [_usd_safe_name(name), _legacy_usd_safe_name(name)]
+        if real_prims is None:
+            prim = candidates[0]
+        else:
+            prim = next((c for c in candidates if c in real_prims), "")
+            if not prim:
+                log(f"mtlx-ref: no material prim for {name!r} in the crate; skipping")
+                continue
+        if prim in used:
+            # Two materials mapping to one prim would make the layer unopenable
+            # ("Duplicate prim"); keep the first and leave the crate's own one.
+            log(f"mtlx-ref: prim {prim!r} already wired; skipping {name!r}")
+            continue
+        used.add(prim)
         body.append(f'        over "{prim}" (')
         body.append(f"            prepend references = @./{mtlx_rel}@</MaterialX/Materials/{surf_path}>")
         body.append("        )")
@@ -2017,6 +2325,9 @@ def export_to_usd(
     # Overwriting the original download would re-encode it with this (newer)
     # Blender and break re-imports in older Blender versions of the addon.
 
+    status("Converting curves to meshes")
+    curve_sources = _convert_curves_to_meshes()
+
     status("Splitting multi-material meshes")
     _split_meshes_by_material()
     progress(0.62, "Split materials")
@@ -2035,6 +2346,7 @@ def export_to_usd(
 
     status("Sanitizing meshes for USD export")
     _sanitize_meshes_for_usd_export()
+    _remove_objects(curve_sources)
     progress(0.68, "Sanitized meshes")
 
     status("Generating USD")
@@ -2106,7 +2418,10 @@ def export_to_usd(
         artifact(out_usd)
         primary = wrapper_usda
     progress(0.93, "Writing normal metadata")
-    _author_usd_normal_metadata(primary, normal_map_target)
+    try:
+        _author_usd_normal_metadata(primary, normal_map_target)
+    except Exception as exc:  # metadata is advisory; a stage USD rejects must not fail the import
+        log(f"usd-normal: skipped, could not author metadata on {os.path.basename(primary)}: {exc}")
     progress(0.99, "Exported USD")
     return primary
 

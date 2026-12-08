@@ -994,6 +994,12 @@ class MaterialXTypeConverter:
                 else:
                     return float_list
 
+            # "r, g, b" strings (e.g. str() of a Blender color) become a list
+            if isinstance(value, str) and "," in value and target_type not in ("string", "filename"):
+                value = [float(part) for part in value.split(",") if part.strip()]
+                if target_type == "float":
+                    return value[0]
+
             # Handle regular types (non-array)
             if target_type == "float":
                 return float(value)
