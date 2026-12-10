@@ -679,17 +679,9 @@ func reportHandlerDo(w http.ResponseWriter, r *http.Request, funcSubscribeNewApp
 	reportTask := NewTask(nil, data.AppID, taskID, "client_status")
 	reportTask.Finish("Client is running")
 
-	toReport := make([]*Task, 0, len(Tasks[data.AppID]))
+	toReport := make([]*Task, 0, len(Tasks[data.AppID])+1)
 	toReport = append(toReport, reportTask)
-	for _, task := range Tasks[data.AppID] {
-		if task.AppID != data.AppID {
-			continue
-		}
-		toReport = append(toReport, task)
-		if task.Status == "finished" || task.Status == "error" {
-			delete(Tasks[data.AppID], task.TaskID)
-		}
-	}
+	toReport = append(toReport, collectReportTasks(data.AppID, data.AckTaskIDs, time.Now())...)
 	TasksMux.Unlock()
 
 	// Broadcast the Client-owned settings on every report so plugins always
@@ -714,6 +706,58 @@ func reportHandlerDo(w http.ResponseWriter, r *http.Request, funcSubscribeNewApp
 	w.Header().Set("Blendkit-Client-Version", ClientVersion)
 	w.WriteHeader(http.StatusOK)
 	w.Write(responseJSON)
+}
+
+// Bounds for finished tasks kept for an ack-aware add-on that never acks them
+// (e.g. it keeps timing out). A task is dropped once it was sent at least
+// maxUnackedReports times AND unackedTaskTTL passed since it was first sent.
+const (
+	maxUnackedReports = 3
+	unackedTaskTTL    = 5 * time.Minute
+)
+
+// collectReportTasks returns the tasks of appID to send in a /report response
+// and removes the finished/error ones that need no further delivery.
+// Caller must hold TasksMux.
+//
+// Without acks (ackIDs == nil, older add-ons) finished/error tasks are deleted
+// as soon as they are sent, as before. With acks, acked tasks are deleted first
+// and the remaining finished/error tasks are re-sent until acked or until they
+// exceed the maxUnackedReports/unackedTaskTTL bound.
+func collectReportTasks(appID int, ackIDs *[]string, now time.Time) []*Task {
+	tasks := Tasks[appID]
+	ackMode := ackIDs != nil
+	if ackMode {
+		for _, id := range *ackIDs {
+			if task, ok := tasks[id]; ok && (task.Status == "finished" || task.Status == "error") {
+				delete(tasks, id)
+			}
+		}
+	}
+
+	toReport := make([]*Task, 0, len(tasks))
+	for _, task := range tasks {
+		if task.AppID != appID {
+			continue
+		}
+		toReport = append(toReport, task)
+		if task.Status != "finished" && task.Status != "error" {
+			continue
+		}
+		if !ackMode {
+			delete(tasks, task.TaskID)
+			continue
+		}
+		if task.firstReportedAt.IsZero() {
+			task.firstReportedAt = now
+		}
+		task.unackedReports++
+		if task.unackedReports >= maxUnackedReports && now.Sub(task.firstReportedAt) >= unackedTaskTTL {
+			BKLog.Printf("%s Dropping %s task %s: not acked after %d reports", EmoWarning, task.TaskType, task.TaskID, task.unackedReports)
+			delete(tasks, task.TaskID)
+		}
+	}
+	return toReport
 }
 
 // reportSoftwareIdentity resolves the host software name and version of a /report request.

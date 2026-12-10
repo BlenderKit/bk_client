@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 // StringOrInt is a string type that can be unmarshaled from both JSON strings
@@ -67,6 +68,12 @@ type GetReportData struct {
 	ProjectName     string `json:"project_name,omitempty"`     // Name of the currently opened project
 	Software        string `json:"software,omitempty"`         // Host software name, e.g. "Blender", "Godot", "Unreal"
 	SoftwareVersion string `json:"software_version,omitempty"` // Host software version, opaque string never parsed
+	// IDs of finished/error tasks the add-on received in earlier reports. A nil
+	// pointer (field absent) means an add-on without ack support: finished tasks
+	// are then deleted as soon as they are sent. When present (even empty), the
+	// Client keeps finished tasks and re-sends them until they are acked, so a
+	// report response the add-on failed to read (e.g. timeout) loses nothing.
+	AckTaskIDs *[]string `json:"ack_task_ids,omitempty"`
 }
 
 // TaskStatusUpdate is a struct for updating the status of a task through a channel.
@@ -127,6 +134,11 @@ type Task struct {
 	Error           error              `json:"-"`                // Internal: error in the task, not to be sent to the add-on
 	Ctx             context.Context    `json:"-"`                // Internal: Context for canceling the task, use in long running functions which support it
 	Cancel          context.CancelFunc `json:"-"`                // Internal: Function for canceling the task
+
+	// Internal, ack mode only (see GetReportData.AckTaskIDs): how often and since
+	// when this finished task was sent without being acked. Guarded by TasksMux.
+	unackedReports  int
+	firstReportedAt time.Time
 }
 
 // SocialNetworkDetails stores details about a social network.
