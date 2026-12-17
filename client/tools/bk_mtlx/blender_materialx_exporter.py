@@ -54,6 +54,16 @@ except ImportError:
 _ACTIVE_LINK_RESOLVER = None
 
 
+def _is_undefined_node(node) -> bool:
+    """Whether Blender could not load this node's type (it shows as an empty red node)."""
+    return getattr(node, "bl_idname", "") == "NodeUndefined"
+
+
+# Inputs that take a shading normal: a magenta placeholder there would tilt the
+# surface instead of flagging the material, so an unsupported source is dropped.
+_NORMAL_INPUTS = frozenset({"Normal", "Coat Normal", "Clearcoat Normal", "Tangent"})
+
+
 def get_input_value_or_connection(node, input_name, exported_nodes=None) -> tuple[bool, Any, str]:
     """Centralized utility to get input value or connection for a Blender node.
 
@@ -78,7 +88,7 @@ def get_input_value_or_connection(node, input_name, exported_nodes=None) -> tupl
         # "value" (a default that may originate from a group boundary) or "none"
         return False, payload, str(input_socket.type)
 
-    if input_socket.is_linked and input_socket.links:
+    if input_socket.is_linked and input_socket.links and not _is_undefined_node(input_socket.links[0].from_node):
         from_node = input_socket.links[0].from_node
         if exported_nodes is not None and from_node in exported_nodes:
             return True, exported_nodes[from_node], str(input_socket.type)
@@ -2086,6 +2096,8 @@ class NodeMapper:
         # Map inputs using type-safe method
         try:
             is_connected, value_or_node, _type_str = get_input_value_or_connection(node, "Color", exported_nodes)
+            if is_connected and value_or_node in getattr(builder, "placeholder_nodes", ()):
+                is_connected = False  # an unsupported source would tilt the surface
             if is_connected:
                 # Get the correct output name from the source node using robust mapping
                 source_node_type = None
@@ -3338,6 +3350,7 @@ class MaterialXExporter:
         # Internal state
         self.exported_nodes = {}
         self._passthrough_outputs = {}
+        self._placeholders: set[str] = set()  # magenta stand-ins for unsupported nodes
         self.texture_paths = {}
         self.builder: MaterialXBuilder | None = None
         self.unsupported_nodes = []
@@ -3797,7 +3810,20 @@ class MaterialXExporter:
         if not getattr(input_socket, "links", None):
             return ("value", getattr(input_socket, "default_value", None), None)
         link = input_socket.links[0]
-        return self._follow_link(link.from_node, link.from_socket)
+        kind, payload, from_socket = self._follow_link(link.from_node, link.from_socket)
+        if kind == "node" and _is_undefined_node(payload):
+            # A node Blender itself no longer knows (e.g. the removed Separate/Combine RGB
+            # in old files): Blender ignores its links and uses the input's own value.
+            self._note_undefined_node(payload)
+            return ("value", getattr(input_socket, "default_value", None), None)
+        return kind, payload, from_socket
+
+    def _note_undefined_node(self, node) -> None:
+        """Report an undefined node once as unsupported."""
+        entry = {"name": node.name, "type": node.type}
+        if entry not in self.unsupported_nodes:
+            self.logger.warning("  %s is undefined in this Blender; its links are ignored", node.name)
+            self.unsupported_nodes.append(entry)
 
     def _follow_link(self, from_node, from_socket):  # noqa: PLR0911
         """Walk backwards through GROUP / GROUP_INPUT / GROUP_OUTPUT / REROUTE boundaries.
@@ -3966,6 +3992,13 @@ class MaterialXExporter:
                 if input_node not in self.exported_nodes:
                     self._export_node(input_node)
                 source_name, source_output = self._source_ref(input_node, from_socket)
+                if source_name in self._placeholders and self._takes_normal(node, input_socket):
+                    self.logger.warning(
+                        "    Input '%s' of %s left unconnected: its source is unsupported",
+                        input_socket.name,
+                        node.name,
+                    )
+                    continue
                 input_nodes[input_socket.name] = source_name
                 input_nodes_by_index[i] = source_name
                 input_outputs_by_index[i] = source_output
@@ -4036,7 +4069,16 @@ class MaterialXExporter:
             value=[1.0, 0.0, 1.0],
         )  # Magenta for unknown nodes
         self.exported_nodes[node] = node_name
+        self._placeholders.add(node_name)
+        self.builder.placeholder_nodes = self._placeholders
         return node_name
+
+    @staticmethod
+    def _takes_normal(node, input_socket) -> bool:
+        """Whether an input is a shading normal or feeds one (Normal Map colour, Bump height)."""
+        if input_socket.name in _NORMAL_INPUTS:
+            return True
+        return (node.type, input_socket.name) in {("NORMAL_MAP", "Color"), ("BUMP", "Height")}
 
     def _write_file(self):
         """Write the MaterialX document to file with Phase 3 enhancements."""
