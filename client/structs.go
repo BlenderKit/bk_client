@@ -738,6 +738,7 @@ type SearchTaskData struct {
 	URLQuery        string `json:"urlquery"`
 	IsValidator     bool   `json:"is_validator"` // is true for validators, so we can do immediate hacks in the Client right after the search results come
 	HistoryID       string `json:"history_id"`
+	TaskType        string `json:"task_type,omitempty"` // Type of the reported task, "search" if empty. See resolveTaskType().
 }
 
 type ReportData struct {

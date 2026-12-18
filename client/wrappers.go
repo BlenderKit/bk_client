@@ -176,6 +176,23 @@ type NonblockingRequestTaskData struct {
 	Headers  map[string]string         `json:"headers"`  // Expands default headers, or overwrites them.
 	Messages NonblockingRequestMessage `json:"messages"` // Error and Success messages to be reported back to the Blender UI.
 	JSON     json.RawMessage           `json:"json"`
+	TaskType string                    `json:"task_type,omitempty"` // Type of the reported task, "wrappers/nonblocking_request" if empty. See resolveTaskType().
+}
+
+// customTaskTypePrefix starts the task types which add-ons may request.
+const customTaskTypePrefix = "collections/"
+
+// resolveTaskType returns the type under which a request is reported to the add-on.
+// Only types with customTaskTypePrefix can be requested, so that a response of an
+// arbitrary request cannot pose as e.g. a login task.
+func resolveTaskType(requested, fallback string) (string, error) {
+	if requested == "" {
+		return fallback, nil
+	}
+	if !strings.HasPrefix(requested, customTaskTypePrefix) {
+		return "", fmt.Errorf("unsupported task_type: %q", requested)
+	}
+	return requested, nil
 }
 
 type NonblockingRequestMessage struct {
@@ -193,6 +210,12 @@ func NonblockingRequestHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	data.TaskType, err = resolveTaskType(data.TaskType, "wrappers/nonblocking_request")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
 	go NonblockingRequest(data)
 	w.WriteHeader(http.StatusOK)
 }
@@ -201,7 +224,7 @@ func NonblockingRequestHandler(w http.ResponseWriter, r *http.Request) {
 // It makes a request to the specified URL and returns the response as result in the Task.
 func NonblockingRequest(data NonblockingRequestTaskData) {
 	taskID := uuid.New().String()
-	AddTaskCh <- NewTask(data, data.AppID, taskID, "wrappers/nonblocking_request")
+	AddTaskCh <- NewTask(data, data.AppID, taskID, data.TaskType)
 
 	reqBody := bytes.NewBuffer(data.JSON)
 	req, err := http.NewRequest(data.Method, data.URL, reqBody)
