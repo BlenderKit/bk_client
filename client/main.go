@@ -945,6 +945,12 @@ func assetSearchHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	data.TaskType, err = resolveTaskType(data.TaskType, "search")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
 	taskID := uuid.New().String()
 	go doAssetSearch(data, taskID)
 
@@ -1027,7 +1033,7 @@ func parseRetryAfter(h string) time.Duration {
 }
 
 func doAssetSearch(data SearchTaskData, taskUUID string) {
-	AddTaskCh <- NewTask(data, data.AppID, taskUUID, "search")
+	AddTaskCh <- NewTask(data, data.AppID, taskUUID, data.TaskType)
 
 	// Honor any active global cooldown from a previous 429 before firing.
 	waitForSearchThrottle()
