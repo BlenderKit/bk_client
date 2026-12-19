@@ -45,7 +45,7 @@ from typing import Any
 
 import bpy  # type: ignore[import-not-found]
 
-EXPORT_FORMAT_VERSION = 4
+EXPORT_FORMAT_VERSION = 5
 """Version of the exported USD layout, written next to it in ``<stem>.export.json``.
 
 Bump it when an export change means cached exports must be redone; callers
@@ -58,6 +58,8 @@ new export (the Client reuses any existing output file).
   so numbered materials no longer collide, plus procedural MaterialX nodes.
 - 4: curve/text objects are exported as the mesh Blender renders instead of
   ``BasisCurves`` whose radius became metre-wide ribbons.
+- 5: the UsdPreviewSurface no longer uses mix masks as colours or bump heights
+  as normal maps.
 """
 
 
@@ -1079,6 +1081,105 @@ def _sanitize_meshes_for_usd_export() -> None:
     rebuilt = len({mesh.as_pointer() for _, mesh in baked})
 
     log(f"sanitize: rebuilt {rebuilt} mesh(es), {failed} failed")
+
+
+# ---------------------------------------------------------------------------
+# UsdPreviewSurface texture choice
+# ---------------------------------------------------------------------------
+# For every shader input, wm.usd_export writes the first image it finds upstream,
+# trying each node's inputs in order. That is the mask of a Mix node (its factor
+# comes first) and the height of a Bump node. These helpers leave only the image
+# that carries the actual value in its way.
+
+
+def _find_output(socket: Any, wanted: tuple[str, ...], inputs_of: Any, seen: set | None = None) -> Any:
+    """Return the first output of a *wanted* node type upstream of *socket*, or ``None``.
+
+    *inputs_of* lists the inputs to follow for a node. Nodes are visited once,
+    as large procedural graphs reach the same node through many paths.
+    """
+    seen = set() if seen is None else seen
+    if not socket.is_linked or not socket.links:
+        return None
+    source = socket.links[0].from_socket
+    if source.node.type in wanted:
+        return source
+    if source.node.name in seen:
+        return None
+    seen.add(source.node.name)
+    for upstream in inputs_of(source.node):
+        found = _find_output(upstream, wanted, inputs_of, seen)
+        if found is not None:
+            return found
+    return None
+
+
+def _value_inputs(node: Any) -> list:
+    """Return the inputs of *node* that carry its value, the most relevant first."""
+    inputs = [socket for socket in node.inputs if socket.enabled]
+    if node.type in ("MIX", "MIX_RGB") and len(inputs) == 3:
+        factor, a, b = inputs
+        replaces = node.blend_type == "MIX" or getattr(node, "data_type", "RGBA") != "RGBA"
+        if replaces and not factor.is_linked and isinstance(factor.default_value, float):
+            if factor.default_value <= 0:
+                return [a]
+            if factor.default_value >= 1:
+                return [b]
+            if factor.default_value > 0.5:
+                return [b, a]
+        return [a, b]
+    # Colour inputs before strengths and factors; sorted() keeps the order otherwise.
+    return sorted(inputs, key=lambda socket: socket.type != "RGBA")
+
+
+def _normal_inputs(node: Any) -> list:
+    """Return the inputs of *node* that carry a normal: a bump height is not one."""
+    return [node.inputs["Normal"]] if node.type == "BUMP" else list(node.inputs)
+
+
+def _set_preview_input(tree: Any, socket: Any, source: Any) -> None:
+    """Feed *socket* from *source*, or from its own value when *source* is ``None``."""
+    for link in list(socket.links):
+        tree.links.remove(link)
+    if source is not None:
+        tree.links.new(source, socket)
+
+
+def _simplify_materials_for_preview() -> int:
+    """Make wm.usd_export pick the right image for each UsdPreviewSurface input.
+
+    Call it after the MaterialX export, which needs the complete node graphs.
+    Inputs whose first image is already the right one are left untouched.
+
+    Returns:
+        How many shader inputs were changed.
+    """
+    changed = 0
+    for material in bpy.data.materials:
+        tree = material.node_tree
+        if tree is None:
+            continue
+        for shader in [node for node in tree.nodes if node.type == "BSDF_PRINCIPLED"]:
+            for socket in shader.inputs:
+                first = _find_output(socket, ("TEX_IMAGE",), lambda node: node.inputs)
+                if first is None:
+                    continue
+                if socket.name in ("Normal", "Coat Normal"):
+                    source = _find_output(socket, ("NORMAL_MAP", "TEX_IMAGE"), _normal_inputs)
+                    if source is not None and source.node.type == "NORMAL_MAP":
+                        _set_preview_input(tree, source.node.inputs["Strength"], None)
+                        image = _find_output(source.node.inputs["Color"], ("TEX_IMAGE",), _value_inputs)
+                    else:
+                        image = source
+                else:
+                    source = image = _find_output(socket, ("TEX_IMAGE",), _value_inputs)
+                if image is not None and image.node == first.node:
+                    continue
+                _set_preview_input(tree, socket, source)
+                changed += 1
+                used = image.node.name if image is not None else "no image"
+                log(f"preview: {material.name!r} {socket.name}: {used} instead of {first.node.name}")
+    return changed
 
 
 _CURVE_OBJECT_TYPES = {"CURVE", "FONT", "SURFACE"}
@@ -2361,6 +2462,9 @@ def export_to_usd(
     use_refs = bool(
         mtlx_references and mtlx_mapping and any(e.get("success") for e in mtlx_mapping.get("materials", []))
     )
+    if use_refs:
+        # Blender's inline MaterialX, written otherwise, needs the complete graphs.
+        _simplify_materials_for_preview()
     geom_rel = f"./{os.path.basename(out_usd)}"
     wrapper_usda = os.path.splitext(out_usd)[0] + ".usda"
 
