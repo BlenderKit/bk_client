@@ -88,6 +88,99 @@ class ForceSingleMaterialTest(unittest.TestCase):
         self.assertEqual([p.material_index for p in obj.data.polygons], [0, 1, 0, 0])
 
 
+class _Inputs(list):
+    def __getitem__(self, key):
+        return next(s for s in self if s.name == key) if isinstance(key, str) else super().__getitem__(key)
+
+
+def _node(kind: str, name: str, inputs: dict | None = None, **attrs: object) -> SimpleNamespace:
+    """Build a fake node; an input given as a node is linked to that node's output."""
+    node = SimpleNamespace(type=kind, name=name, inputs=_Inputs(), **attrs)
+    node.out = SimpleNamespace(node=node)
+    for label, value in (inputs or {}).items():
+        linked = isinstance(value, SimpleNamespace)
+        socket = SimpleNamespace(name=label, enabled=True, default_value=None if linked else value)
+        socket.type = "VALUE" if label in ("Factor", "Strength", "Height", "Roughness") else "RGBA"
+        socket.is_linked = linked
+        socket.links = [SimpleNamespace(from_socket=value.out, to_socket=socket)] if linked else []
+        node.inputs.append(socket)
+    return node
+
+
+class _Links:
+    def remove(self, link: SimpleNamespace) -> None:
+        link.to_socket.links.remove(link)
+        link.to_socket.is_linked = False
+
+    def new(self, source: SimpleNamespace, socket: SimpleNamespace) -> None:
+        socket.links.append(SimpleNamespace(from_socket=source, to_socket=socket))
+        socket.is_linked = True
+
+
+class PreviewTextureTest(unittest.TestCase):
+    """The image each UsdPreviewSurface input gets from a Blender node graph."""
+
+    def setUp(self) -> None:
+        """Load the recipe and make two images."""
+        self.recipe = _load_recipe()
+        self.recipe.log = lambda _msg: None
+        self.albedo = _node("TEX_IMAGE", "albedo")
+        self.mask = _node("TEX_IMAGE", "mask")
+
+    def _simplify(self, **inputs: object) -> tuple[int, dict]:
+        """Simplify a material; return the change count and each input's source node name."""
+        shader = _node("BSDF_PRINCIPLED", "shader", {k.replace("_", " "): v for k, v in inputs.items()})
+        material = SimpleNamespace(name="m", node_tree=SimpleNamespace(nodes=[shader], links=_Links()))
+        self.recipe.bpy = SimpleNamespace(data=SimpleNamespace(materials=[material]))
+        changed = self.recipe._simplify_materials_for_preview()  # noqa: SLF001
+        return changed, {s.name: s.links[0].from_socket.node.name if s.links else None for s in shader.inputs}
+
+    def _mix(self, factor: object, a: object, b: object) -> SimpleNamespace:
+        return _node("MIX", "mix", {"Factor": factor, "A": a, "B": b}, blend_type="MIX", data_type="RGBA")
+
+    def test_mix_mask_is_not_the_colour(self) -> None:
+        """An image mixed by a mask is exported, not the mask."""
+        self.assertEqual(
+            self._simplify(Base_Color=self._mix(self.mask, self.albedo, (1, 0, 0))), (1, {"Base Color": "albedo"})
+        )
+
+    def test_mix_of_plain_colours_drops_the_mask(self) -> None:
+        """Without an image among the mixed colours there is no texture to export."""
+        self.assertEqual(
+            self._simplify(Base_Color=self._mix(self.mask, (0, 0, 0), (1, 1, 1))), (1, {"Base Color": None})
+        )
+
+    def test_constant_factor_picks_the_stronger_side(self) -> None:
+        """A fixed factor decides between two images."""
+        other = _node("TEX_IMAGE", "other")
+        for factor, expected in ((0.0, "albedo"), (0.3, "albedo"), (0.7, "other"), (1.0, "other")):
+            with self.subTest(factor=factor):
+                _, sources = self._simplify(Base_Color=self._mix(factor, self.albedo, other))
+                self.assertIn(sources["Base Color"], (expected, "mix"))
+                if expected == "other":
+                    self.assertEqual(sources["Base Color"], "other")
+
+    def test_bump_height_is_not_a_normal_map(self) -> None:
+        """A bump height leaves the normal input empty."""
+        bump = _node("BUMP", "bump", {"Strength": 0.1, "Height": self.albedo, "Normal": (0, 0, 0)})
+        self.assertEqual(self._simplify(Normal=bump), (1, {"Normal": None}))
+
+    def test_bump_on_top_of_a_normal_map_keeps_the_normal_map(self) -> None:
+        """The normal map below a bump is used."""
+        normal_map = _node("NORMAL_MAP", "normal_map", {"Strength": 1.0, "Color": self.mask})
+        bump = _node("BUMP", "bump", {"Height": self.albedo, "Normal": normal_map})
+        self.assertEqual(self._simplify(Normal=bump), (1, {"Normal": "normal_map"}))
+
+    def test_correct_graphs_are_left_alone(self) -> None:
+        """Inputs that already lead to the right image keep their nodes."""
+        invert = _node("INVERT", "invert", {"Factor": 1.0, "Color": self.mask})
+        normal_map = _node("NORMAL_MAP", "normal_map", {"Strength": 1.0, "Color": self.mask})
+        self.assertEqual(
+            self._simplify(Base_Color=self.albedo, Roughness=invert, Normal=normal_map),
+            (0, {"Base Color": "albedo", "Roughness": "invert", "Normal": "normal_map"}),
+        )
+
+
 class ExportStampTest(unittest.TestCase):
     """The ``<stem>.export.json`` stamp callers use to drop stale cached exports."""
 
