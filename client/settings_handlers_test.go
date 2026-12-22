@@ -90,6 +90,11 @@ func TestSettingsEditorSaves(t *testing.T) {
 	SettingsStore = store
 	t.Cleanup(func() { SettingsStore = old })
 
+	blenderPath := filepath.Join(t.TempDir(), "blender.exe") // Absolute on every platform.
+	blenderPathJSON, err := json.Marshal(blenderPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	tests := []struct {
 		handler http.HandlerFunc
 		body    string
@@ -97,7 +102,7 @@ func TestSettingsEditorSaves(t *testing.T) {
 		{setSettingsHandler, `{"usage_data_opt_out":true}`},
 		{setVariableHandler, `{"plugin":"offline-app","variable":"options","value":"{\"count\":3,\"enabled\":true}"}`},
 		{setVariableHandler, `{"variable":"text","value":"00123"}`},
-		{setExecutableHandler, `{"name":"blender","version":"4.2","path":"C:\\Blender\\blender.exe","args":["--background","file with spaces.blend"]}`},
+		{setExecutableHandler, `{"name":"blender","version":"4.2","path":` + string(blenderPathJSON) + `,"args":["--background","file with spaces.blend"]}`},
 	}
 	for _, tt := range tests {
 		resp := httptest.NewRecorder()
@@ -119,7 +124,7 @@ func TestSettingsEditorSaves(t *testing.T) {
 		t.Fatal("variable strings were not preserved")
 	}
 	exe := snap.Executables["blender"][0]
-	if exe.Path != `C:\Blender\blender.exe` || len(exe.Args) != 2 || exe.Args[1] != "file with spaces.blend" {
+	if exe.Path != blenderPath || len(exe.Args) != 2 || exe.Args[1] != "file with spaces.blend" {
 		t.Fatalf("unexpected executable: %+v", exe)
 	}
 	resp := httptest.NewRecorder()
