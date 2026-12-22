@@ -77,13 +77,13 @@ func runTray(listenAddr string) {
 						}
 					}
 				case <-mNetwork.ClickedCh:
-					openInBrowser(statusURL)
+					openInBrowser(statusURL + "#code=" + newPageCode())
 				case <-mOpenWeb.ClickedCh:
 					openInBrowser(getServer())
 				case <-mOpenStatus.ClickedCh:
-					openInBrowser(statusURL)
+					openInBrowser(statusURL + "#code=" + newPageCode())
 				case <-mOpenDev.ClickedCh:
-					openInBrowser(devURL)
+					openInBrowser(devURL + "#code=" + newPageCode())
 				case <-mQuit.ClickedCh:
 					systray.Quit()
 					return

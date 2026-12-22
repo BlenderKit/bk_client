@@ -495,6 +495,7 @@ func TestUpdateAvailableSoftware(t *testing.T) {
 // Test if the Client handles the CORS preflight checks (OPTIONS requests) correctly.
 // For correct origins the allow-methods, allow-headers and allow-private-network should be set.
 func TestBkclientjsPreflightResponses(t *testing.T) {
+	t.Setenv("BLENDKIT_DEBUG", "1") // localhost:8765 is a local bkclient.js development origin
 	tests := []struct {
 		name                        string
 		endpoint                    string
@@ -624,6 +625,7 @@ func TestBkclientjsPreflightResponses(t *testing.T) {
 // Test the actual request comming to get the bkclientjs /status.
 // Browsers only do this request after the OPTIONS preflight check for CORS and private_network passes.
 func TestBkclientjsStatusHandler(t *testing.T) {
+	t.Setenv("BLENDKIT_DEBUG", "1") // localhost:8765 is a local bkclient.js development origin
 	tests := []struct {
 		name                 string
 		origin               string

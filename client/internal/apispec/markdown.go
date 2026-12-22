@@ -29,6 +29,8 @@ func Markdown(version string) string {
 	b.WriteString("A machine-readable [OpenAPI 3.1 spec](openapi.json) is generated alongside this file. ")
 	b.WriteString("Import it into Postman/Insomnia, render it with Swagger UI/Redoc, or generate client SDKs from it.\n\n")
 
+	b.WriteString(authorizationDoc)
+
 	// Index.
 	b.WriteString("## Endpoints by group\n\n")
 	routesByTag := groupByTag()
@@ -38,8 +40,8 @@ func Markdown(version string) string {
 			continue
 		}
 		fmt.Fprintf(&b, "### %s\n\n", tag)
-		b.WriteString("| Method | Path | Versioned | Auth | Summary | Request body |\n")
-		b.WriteString("|---|---|:---:|:---:|---|---|\n")
+		b.WriteString("| Method | Path | Access | Versioned | API key | Summary | Request body |\n")
+		b.WriteString("|---|---|---|:---:|:---:|---|---|\n")
 		for _, r := range routes {
 			versioned := ""
 			if r.Versioned {
@@ -53,8 +55,8 @@ func Markdown(version string) string {
 			if r.RequestType != "" {
 				req = "`" + r.RequestType + "`"
 			}
-			fmt.Fprintf(&b, "| %s | `%s` | %s | %s | %s | %s |\n",
-				strings.Join(r.Methods, ", "), r.Path, versioned, auth, r.Summary, req)
+			fmt.Fprintf(&b, "| %s | `%s` | %s | %s | %s | %s | %s |\n",
+				strings.Join(r.Methods, ", "), r.Path, accessName(r.Access), versioned, auth, r.Summary, req)
 		}
 		b.WriteString("\n")
 	}
@@ -91,6 +93,35 @@ func Markdown(version string) string {
 	}
 
 	return b.String()
+}
+
+const authorizationDoc = "## Authorization\n" +
+	"\n" +
+	"The Client generates a random token at each start. Requests have to carry it in the\n" +
+	"`Blendkit-Client-Token` header, unless the endpoint has another access listed below.\n" +
+	"Other requests are answered with 401.\n" +
+	"\n" +
+	"The token is in a file readable only by the user, named by the port of the Client:\n" +
+	"\n" +
+	"1. `<client directory>/tokens/<port>`, where the client directory is\n" +
+	"   `%LOCALAPPDATA%\\blendkit_client` on Windows and `$XDG_DATA_HOME/blendkit_client`\n" +
+	"   (by default `~/.local/share/blendkit_client`) elsewhere\n" +
+	"2. `<temporary directory>/blendkit_client/tokens/<port>`, used when the former is not\n" +
+	"   writable. The temporary directory is `%TEMP%` on Windows, `$TMPDIR` on macOS and\n" +
+	"   `$XDG_RUNTIME_DIR` elsewhere.\n" +
+	"\n" +
+	"Read the file for each request, as the token changes when the Client restarts.\n" +
+	"\n" +
+	"The body of a POST request has to have the `application/json` content type, optionally\n" +
+	"with a charset. Other types are answered with 415.\n" +
+	"\n" +
+	""
+
+func accessName(a Access) string {
+	if a == AccessToken {
+		return "token"
+	}
+	return string(a)
 }
 
 func groupByTag() map[string][]Route {

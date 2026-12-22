@@ -26,6 +26,12 @@
       "type": "boolean",
       "default": true,
       "description": "Apply modifiers before exporting."
+    },
+    {
+      "name": "texture_max_px",
+      "type": "integer",
+      "default": 0,
+      "description": "Downscale textures whose longest side exceeds this, 0 keeps them."
     }
   ]
 }

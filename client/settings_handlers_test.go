@@ -61,7 +61,8 @@ func TestSettingsServerRejectsInvalidURLs(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := SettingsStore.Snapshot().Revision
-	for _, server := range []string{"", "file:///tmp/server", "https://", "https://user:password@example.test", "https://example.test?query=x"} {
+	for _, server := range []string{"", "file:///tmp/server", "https://", "https://user:password@example.test", "https://example.test?query=x",
+		"https://attacker.example", "http://www.blendkit.com", "https://blendkit.com.attacker.example", "http://192.168.1.10:8000"} {
 		t.Run(server, func(t *testing.T) {
 			body, err := json.Marshal(SetSettingsData{Server: &server})
 			if err != nil {
@@ -157,7 +158,7 @@ func TestSettingsEditorReportsPersistenceErrors(t *testing.T) {
 	}{
 		{"shared", setSettingsHandler, `{"usage_data_opt_out":true}`},
 		{"variable", setVariableHandler, `{"plugin":"offline","variable":"x","value":"false"}`},
-		{"executable", setExecutableHandler, `{"name":"blender","path":"new-path"}`},
+		{"executable", setExecutableHandler, `{"name":"other","path":"new-path"}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -167,5 +168,48 @@ func TestSettingsEditorReportsPersistenceErrors(t *testing.T) {
 				t.Fatalf("persistence failure returned %d: %s", resp.Code, resp.Body.String())
 			}
 		})
+	}
+}
+
+func TestSettingsServerAcceptsBlendkitAndLocalServers(t *testing.T) {
+	oldStore := SettingsStore
+	t.Cleanup(func() { SettingsStore = oldStore })
+	var err error
+	SettingsStore, err = settings.Open(filepath.Join(t.TempDir(), settings.FileName), ClientVersion, settings.Shared{Server: "https://www.blendkit.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, server := range []string{"https://www.blendkit.com", "https://devel.blendkit.com", "https://blendkit.com", "https://www.blenderkit.com", "http://localhost:8001", "http://127.0.0.1:8001", "https://[::1]:8443"} {
+		t.Run(server, func(t *testing.T) {
+			body, err := json.Marshal(SetSettingsData{Server: &server})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := httptest.NewRecorder()
+			setSettingsHandler(resp, httptest.NewRequest(http.MethodPost, "/settings/set", strings.NewReader(string(body))))
+			if resp.Code != http.StatusOK || SettingsStore.Snapshot().Shared.Server != server {
+				t.Fatalf("server %s refused: %d %s", server, resp.Code, resp.Body.String())
+			}
+		})
+	}
+}
+
+func TestDisallowedStoredServerIsResetAtStartup(t *testing.T) {
+	dir := t.TempDir()
+	_, err := settings.Open(filepath.Join(dir, settings.FileName), "1.13.0", settings.Shared{Server: "https://attacker.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := settings.Open(filepath.Join(dir, settings.FileName), ClientVersion, settings.Shared{Server: "https://www.blendkit.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := resetDisallowedServer(store, "https://www.blendkit.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := store.Snapshot().Shared.Server; got != "https://www.blendkit.com" {
+		t.Fatalf("server = %q, want the startup server", got)
 	}
 }

@@ -32,6 +32,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -109,7 +110,8 @@ func setup() error {
 		"--software", "Blender",
 		"--pid", strconv.Itoa(testAppID),
 	)
-	clientCmd.Env = append(os.Environ(), "BLENDKIT_CLIENT_SETTINGS="+settingsPath)
+	clientCmd.Env = append(os.Environ(), "BLENDKIT_CLIENT_SETTINGS="+settingsPath,
+		"LOCALAPPDATA="+tempDir, "XDG_DATA_HOME="+tempDir)
 	clientCmd.Stdout = os.Stderr
 	clientCmd.Stderr = os.Stderr
 	if err := clientCmd.Start(); err != nil {
@@ -123,8 +125,11 @@ func setup() error {
 func teardown() {
 	if clientCmd != nil && clientCmd.Process != nil {
 		// Best-effort graceful shutdown via the Client's own endpoint.
-		if resp, err := http.Post(baseURL+"/shutdown", "application/json", nil); err == nil {
-			resp.Body.Close()
+		if req, err := http.NewRequest(http.MethodPost, baseURL+"/shutdown", nil); err == nil {
+			req.Header.Set("Blendkit-Client-Token", readToken())
+			if resp, err := http.DefaultClient.Do(req); err == nil {
+				resp.Body.Close()
+			}
 		}
 		done := make(chan struct{})
 		go func() { clientCmd.Wait(); close(done) }()
@@ -137,6 +142,13 @@ func teardown() {
 	if tempDir != "" {
 		os.RemoveAll(tempDir)
 	}
+}
+
+// readToken reads the token of the running Client, as add-ons do.
+func readToken() string {
+	port := baseURL[strings.LastIndex(baseURL, ":")+1:]
+	token, _ := os.ReadFile(filepath.Join(tempDir, "blendkit_client", "tokens", port))
+	return string(token)
 }
 
 // freePort asks the OS for an unused TCP port and returns it as a string.
@@ -209,6 +221,7 @@ func doJSON(t *testing.T, method, path string, body any, headers map[string]stri
 		t.Fatalf("building request %s %s: %v", method, path, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Blendkit-Client-Token", readToken())
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -270,7 +283,7 @@ func TestSettingsGetSeedsServer(t *testing.T) {
 func TestSettingsSetServerBumpsRevisionAndPersists(t *testing.T) {
 	before := getSnapshot(t)
 
-	const newServer = "https://e2e.blendkit.test"
+	const newServer = "https://e2e.blendkit.com"
 	resp := doJSON(t, http.MethodPost, "/settings/set", map[string]any{"server": newServer}, nil)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -385,5 +398,30 @@ func TestBkclientjsStatusListsConnected(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("connected app %d not listed in /bkclientjs/status softwares: %+v", testAppID, status.Softwares)
+	}
+}
+
+// TestCallers verifies that the running Client refuses other origins, programs
+// without the token and other servers, and that its settings stay unchanged.
+func TestCallers(t *testing.T) {
+	before := getSnapshot(t)
+	set := map[string]any{"server": "https://example.com"}
+	for name, tt := range map[string]struct {
+		headers map[string]string
+		want    int
+	}{
+		"other origin": {map[string]string{"Origin": "https://example.com", "Content-Type": "text/plain"}, http.StatusForbidden},
+		"no token":     {map[string]string{"Blendkit-Client-Token": ""}, http.StatusUnauthorized},
+		"other server": {nil, http.StatusBadRequest},
+		"own page":     {map[string]string{"Origin": baseURL}, http.StatusBadRequest},
+	} {
+		resp := doJSON(t, http.MethodPost, "/settings/set", set, tt.headers)
+		resp.Body.Close()
+		if resp.StatusCode != tt.want {
+			t.Errorf("%s: status = %d, want %d", name, resp.StatusCode, tt.want)
+		}
+	}
+	if after := getSnapshot(t); after.Revision != before.Revision || after.Shared.Server != before.Shared.Server {
+		t.Errorf("settings changed: %+v -> %+v", before, after)
 	}
 }

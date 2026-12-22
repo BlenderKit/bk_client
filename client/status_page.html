@@ -344,8 +344,29 @@
     refreshFailed = false;
   }
 
+  // The tray opens this page with a one-time code, exchanged here for the Client token.
+  const TOKEN_KEY = "blendkit-client-token";
+  async function unlock() {
+    const code = new URLSearchParams(location.hash.slice(1)).get("code");
+    if (!code) return;
+    history.replaceState(null, "", location.pathname);
+    const resp = await fetch("/page/unlock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    if (resp.ok) sessionStorage.setItem(TOKEN_KEY, (await resp.json()).token);
+  }
+
+  async function callClient(path, options = {}) {
+    const headers = { ...options.headers, "Blendkit-Client-Token": sessionStorage.getItem(TOKEN_KEY) || "" };
+    const resp = await fetch(path, { ...options, headers });
+    if (resp.status === 401) throw new Error("Open this page from the Blendkit tray icon to see and change the Client.");
+    return resp;
+  }
+
   async function post(path, body) {
-    const resp = await fetch(path, {
+    const resp = await callClient(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body || {}),
@@ -586,7 +607,7 @@
     status.className = "settings-help";
     status.textContent = "Loading settings...";
     try {
-      const resp = await fetch("/settings/get", { cache: "no-store" });
+      const resp = await callClient("/settings/get", { cache: "no-store" });
       if (!resp.ok) throw new Error(`${resp.status} ${await resp.text()}`);
       const snap = await resp.json();
       renderSettings(snap);
@@ -670,7 +691,7 @@
 
   async function refreshNetwork() {
     try {
-      const resp = await fetch("/network/health", { cache: "no-store" });
+      const resp = await callClient("/network/health", { cache: "no-store" });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       const results = data.results || [];
@@ -723,7 +744,7 @@
   async function refresh() {
     let data;
     try {
-      const resp = await fetch("/addons/list", { cache: "no-store" });
+      const resp = await callClient("/addons/list", { cache: "no-store" });
       if (!resp.ok) throw new Error(`${resp.status} ${await resp.text()}`);
       data = await resp.json();
     } catch (e) {
@@ -809,10 +830,12 @@
   fields($("client"), CLIENT);
   $("overview-version").textContent = CLIENT.version;
   $("overview-port").textContent = CLIENT.port;
-  selectPanel(location.hash.slice(1));
-  loadSettings();
-  refresh();
-  refreshNetwork();
+  unlock().catch(() => {}).finally(() => {
+    selectPanel(location.hash.slice(1));
+    loadSettings();
+    refresh();
+    refreshNetwork();
+  });
   setInterval(() => {
     if (document.visibilityState === "visible") refreshNetwork();
   }, 10000);

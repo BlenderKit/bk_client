@@ -1,11 +1,21 @@
 {
+  "components": {
+    "securitySchemes": {
+      "clientToken": {
+        "description": "Token of the running Client, see Authorization in API.md.",
+        "in": "header",
+        "name": "Blendkit-Client-Token",
+        "type": "apiKey"
+      }
+    }
+  },
   "info": {
     "description": "Local HTTP API exposed by the Blendkit-Client (formerly daemon). The Client runs on localhost and bridges Blendkit DCC add-ons (Blender, Godot, and embedders such as Maya and Rhino) with the Blendkit web service.\n\nMost endpoints are registered twice: once under the bare path (e.g. `/report`) and once under a versioned prefix matching the running Client's major.minor version (e.g. `/vX.Y/report`). Both are equivalent; only the bare paths are listed here.\n\nThis document is generated from the Go route registry in `internal/apispec` by `cmd/apidocgen`. Do not edit it by hand.",
     "license": {
       "name": "GPL-2.0-or-later"
     },
     "title": "Blendkit-Client API",
-    "version": "1.13.22"
+    "version": "1.14.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -24,10 +34,12 @@
             "description": "Internal server error."
           }
         },
+        "security": [],
         "summary": "Client status page",
         "tags": [
           "core"
-        ]
+        ],
+        "x-access": "own page"
       }
     },
     "/addons/list": {
@@ -296,10 +308,12 @@
             "description": "Internal server error."
           }
         },
+        "security": [],
         "summary": "Browser: request asset download",
         "tags": [
           "bkclientjs"
-        ]
+        ],
+        "x-access": "website"
       }
     },
     "/bkclientjs/status": {
@@ -317,10 +331,12 @@
             "description": "Internal server error."
           }
         },
+        "security": [],
         "summary": "Browser: Client status",
         "tags": [
           "bkclientjs"
-        ]
+        ],
+        "x-access": "website"
       }
     },
     "/blender/asset_download": {
@@ -678,10 +694,12 @@
             "description": "Internal server error."
           }
         },
+        "security": [],
         "summary": "OAuth2 redirect landing",
         "tags": [
           "login"
-        ]
+        ],
+        "x-access": "open"
       }
     },
     "/debug": {
@@ -720,10 +738,12 @@
             "description": "Internal server error."
           }
         },
+        "security": [],
         "summary": "Developer test dashboard",
         "tags": [
           "core"
-        ]
+        ],
+        "x-access": "own page"
       }
     },
     "/executable/get": {
@@ -988,6 +1008,41 @@
         "tags": [
           "login"
         ]
+      }
+    },
+    "/page/unlock": {
+      "post": {
+        "description": "Exchanges a one-time code for the Client token. The tray icon opens the status page and the dev dashboard with such a code, valid for one minute.",
+        "operationId": "pageUnlockHandler",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "JSON body. See Go struct `PageUnlockData` in package main (client/structs.go and related files).",
+                "type": "object",
+                "x-go-type": "PageUnlockData"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response."
+          },
+          "400": {
+            "description": "Bad request (invalid or unparseable body)."
+          },
+          "500": {
+            "description": "Internal server error."
+          }
+        },
+        "security": [],
+        "summary": "Get the token for the Client's own page",
+        "tags": [
+          "core"
+        ],
+        "x-access": "own page"
       }
     },
     "/profiles/download_gravatar_image": {
@@ -1395,7 +1450,7 @@
     },
     "/run_blender_script": {
       "post": {
-        "description": "Runs a Python recipe under headless Blender. Used by external embedders (e.g. the Rhino plug-in) and available for the add-on's own background-script needs.",
+        "description": "Runs a Python recipe under headless Blender. The recipe is chosen by script_id from /tools/list; other scripts are not accepted.",
         "operationId": "runBlenderScriptHandler",
         "requestBody": {
           "content": {
@@ -1533,25 +1588,6 @@
       }
     },
     "/shutdown": {
-      "get": {
-        "description": "Schedules a graceful exit of the Client process shortly after responding 200 OK.",
-        "operationId": "shutdownHandler",
-        "responses": {
-          "200": {
-            "description": "Successful response."
-          },
-          "400": {
-            "description": "Bad request (invalid or unparseable body)."
-          },
-          "500": {
-            "description": "Internal server error."
-          }
-        },
-        "summary": "Shut down the Client",
-        "tags": [
-          "core"
-        ]
-      },
       "post": {
         "description": "Schedules a graceful exit of the Client process shortly after responding 200 OK.",
         "operationId": "shutdownHandler",
@@ -1793,6 +1829,11 @@
       }
     }
   },
+  "security": [
+    {
+      "clientToken": []
+    }
+  ],
   "servers": [
     {
       "description": "Local Blendkit-Client. Default port is 62485.",

@@ -28,6 +28,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/google/uuid"
@@ -53,6 +54,15 @@ func BlockingFileDownloadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer r.Body.Close()
+
+	if err := checkServiceURL(data.URL); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !filepath.IsAbs(data.Filepath) {
+		http.Error(w, "filepath must be absolute", http.StatusBadRequest)
+		return
+	}
 
 	file, err := os.Create(data.Filepath)
 	if err != nil {
@@ -125,6 +135,11 @@ func BlockingRequestHandler(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&data); err != nil {
 		log.Printf("Error decoding request body: %v", err)
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	if err := checkServiceURL(data.URL); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
@@ -212,6 +227,11 @@ func NonblockingRequestHandler(w http.ResponseWriter, r *http.Request) {
 
 	data.TaskType, err = resolveTaskType(data.TaskType, "wrappers/nonblocking_request")
 	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	if err := checkServiceURL(data.URL); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}

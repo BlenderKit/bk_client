@@ -10,13 +10,8 @@
 // POST /run_blender_script — generic "run a Python recipe under
 // headless Blender" endpoint.
 //
-// Caller picks a recipe via:
-//   - script_id   : resolves to a bundled recipe — first an embedded
-//                   copy (see bundledTools below), then $BLENDKIT_TOOLS_DIR,
-//                   then <exe_dir>/tools/. Use this for stable recipes
-//                   shipped with the binary.
-//   - script_path : absolute path to a caller-supplied script. Escape
-//                   hatch for embedder-specific work.
+// Caller picks a bundled recipe via script_id (see bundledTools below).
+// Host-specific recipes belong to tools/ as well.
 //
 // `params` is forwarded to the script as a temp JSON file (passed as
 // the last arg after `--`); the recipe parses it. The client never
@@ -36,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net/http"
 	"os"
@@ -74,11 +70,9 @@ import (
 var bundledTools embed.FS
 
 // RunBlenderScriptData is the JSON body of POST /run_blender_script.
-// Caller MUST set exactly one of ScriptID or ScriptPath, plus
-// BlenderExePath.
+// ScriptID names one of the bundled recipes, see /tools/list.
 type RunBlenderScriptData struct {
-	ScriptID   string `json:"script_id,omitempty"`
-	ScriptPath string `json:"script_path,omitempty"`
+	ScriptID string `json:"script_id"`
 
 	BlenderExePath string `json:"blender_exe_path"`
 
@@ -110,12 +104,8 @@ func runBlenderScriptHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Error parsing JSON: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if data.ScriptID == "" && data.ScriptPath == "" {
-		http.Error(w, "either script_id or script_path is required", http.StatusBadRequest)
-		return
-	}
-	if data.ScriptID != "" && data.ScriptPath != "" {
-		http.Error(w, "set either script_id or script_path, not both", http.StatusBadRequest)
+	if !isBundledScript(data.ScriptID) {
+		http.Error(w, fmt.Sprintf("unknown script_id %q, see /tools/list", data.ScriptID), http.StatusBadRequest)
 		return
 	}
 	// blender_exe_path is the caller-supplied override. When omitted, fall back
@@ -134,6 +124,11 @@ func runBlenderScriptHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := checkBlenderExecutable(data.BlenderExePath); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
 	taskID := uuid.New().String()
 	go doRunBlenderScript(data, taskID)
 
@@ -143,74 +138,55 @@ func runBlenderScriptHandler(w http.ResponseWriter, r *http.Request) {
 	w.Write(respJSON)
 }
 
-// resolveBundledScript maps a script_id to an absolute file path that
-// Blender can launch via --python.
-//
-// Lookup order, first match wins:
-//  1. $BLENDKIT_TOOLS_DIR/<id>.py
-//     - explicit override (dev). Wins
-//     over embed so edits show up
-//     without a rebuild.
-//  2. embed.FS bundledTools
-//     - production: extract a
-//     per-version cache copy to
-//     os.TempDir() and return that.
-//     Self-contained binary — no
-//     sibling tools/ directory needs
-//     to be shipped or installed.
-//  3. <exe_dir>/tools/<id>.py
-//     - back-compat with legacy
-//     installs that DO ship tools/
-//     next to the binary.
-//  4. <cwd>/tools/<id>.py
-//     - `go run` dev fallback.
-//
-// The embedded extraction reuses one temp dir per client version
-// (os.TempDir()/bk_client/v<ClientVersion>/tools/<id>.py).
-// Always-overwrite keeps it idempotent even when a previous run left
-// stale bytes there.
+// isBundledScript reports whether the ID names a recipe embedded in the binary.
+func isBundledScript(id string) bool {
+	if id == "" || strings.ContainsAny(id, `/\.`) {
+		return false
+	}
+	_, err := fs.Stat(bundledTools, "tools/"+id+".py")
+	return err == nil
+}
+
+// resolveBundledScript returns the absolute path of a bundled recipe, which Blender
+// can run via --python. For development, $BLENDKIT_TOOLS_DIR/<id>.py is used instead
+// of the embedded copy, so that edits do not need a rebuild.
 func resolveBundledScript(id string) (string, error) {
+	if !isBundledScript(id) {
+		return "", fmt.Errorf("unknown script_id %q", id)
+	}
 	if env := os.Getenv("BLENDKIT_TOOLS_DIR"); env != "" {
 		p := filepath.Join(env, id+".py")
 		if _, err := os.Stat(p); err == nil {
 			return p, nil
 		}
 	}
-	if p, err := extractEmbeddedScript(id); err == nil {
-		return p, nil
-	}
-	if exe, err := os.Executable(); err == nil {
-		p := filepath.Join(filepath.Dir(exe), "tools", id+".py")
-		if _, err := os.Stat(p); err == nil {
-			return p, nil
+	return extractEmbeddedScript(id)
+}
+
+// toolsCacheDir returns the directory for the extracted recipes. It has to belong to
+// the user, so the shared temporary directory is not used directly.
+func toolsCacheDir() (string, error) {
+	if dir := clientDirectoryPath(); dir != "" {
+		dir = filepath.Join(dir, "tools", "v"+ClientVersion)
+		if err := os.MkdirAll(dir, 0o700); err == nil {
+			return dir, nil
 		}
 	}
-	if cwd, err := os.Getwd(); err == nil {
-		p := filepath.Join(cwd, "tools", id+".py")
-		if _, err := os.Stat(p); err == nil {
-			return p, nil
-		}
-	}
-	return "", fmt.Errorf("script_id %q not found (looked under $BLENDKIT_TOOLS_DIR, embedded recipes, <exe>/tools/, <cwd>/tools/)", id)
+	return os.MkdirTemp("", "bk_client_tools_")
 }
 
 // extractEmbeddedScript reads tools/<id>.py from the embed.FS and
-// writes it under os.TempDir()/bk_client/v<ClientVersion>/tools/.
+// writes it to toolsCacheDir.
 // Returns the path of the materialised copy. Returns an error if the
-// script isn't bundled, or if the write fails (caller falls back to
-// the filesystem lookup in resolveBundledScript).
+// script isn't bundled, or if the write fails.
 func extractEmbeddedScript(id string) (string, error) {
 	embeddedName := "tools/" + id + ".py"
 	data, err := bundledTools.ReadFile(embeddedName)
 	if err != nil {
 		return "", err
 	}
-	// Per-version subdir means an upgraded client won't reuse stale
-	// extracted bytes from a previous install — and uninstalling the
-	// client leaves a tidy "bk_client/" directory the user can
-	// safely delete.
-	cacheDir := filepath.Join(os.TempDir(), "bk_client", "v"+ClientVersion, "tools")
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+	cacheDir, err := toolsCacheDir()
+	if err != nil {
 		return "", fmt.Errorf("creating embed cache dir: %w", err)
 	}
 	cachePath := filepath.Join(cacheDir, id+".py")
@@ -323,14 +299,10 @@ func doRunBlenderScript(data RunBlenderScriptData, taskID string) {
 	Tasks[data.AppID][taskID] = task
 	TasksMux.Unlock()
 
-	scriptPath := data.ScriptPath
-	if scriptPath == "" {
-		var err error
-		scriptPath, err = resolveBundledScript(data.ScriptID)
-		if err != nil {
-			TaskErrorCh <- &TaskError{AppID: data.AppID, TaskID: taskID, Error: err}
-			return
-		}
+	scriptPath, err := resolveBundledScript(data.ScriptID)
+	if err != nil {
+		TaskErrorCh <- &TaskError{AppID: data.AppID, TaskID: taskID, Error: err}
+		return
 	}
 
 	// Cache: skip the run if the requested output already exists.
