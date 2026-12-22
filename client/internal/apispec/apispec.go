@@ -7,9 +7,24 @@
 //     registry stays in sync with the real mux.HandleFunc registrations in main.go.
 //
 // Adding, removing or renaming an endpoint in main.go without updating this
-// registry will fail the drift test. This keeps the published API documentation
-// always matching the actual server behaviour, without changing runtime behaviour.
+// registry will fail the drift test. The Client also uses the registry at runtime:
+// it accepts only the listed Methods and only the callers allowed by Access.
 package apispec
+
+// Access tells who may call a route.
+type Access string
+
+const (
+	// AccessToken is the default: add-ons and the Client's own pages, which send
+	// the Client token.
+	AccessToken Access = ""
+	// AccessOwnPage is for the Client's own pages, which are opened without the token.
+	AccessOwnPage Access = "own page"
+	// AccessWebsite is for pages on https://*.blendkit.com.
+	AccessWebsite Access = "website"
+	// AccessOpen is for GET addresses to which the website redirects the browser.
+	AccessOpen Access = "open"
+)
 
 // Route describes a single HTTP endpoint exposed by the Client.
 type Route struct {
@@ -17,6 +32,8 @@ type Route struct {
 	Path string
 	// Methods are the accepted HTTP methods, e.g. []string{"POST"}.
 	Methods []string
+	// Access tells who may call the route, by default only holders of the token.
+	Access Access
 	// Versioned reports whether the route is also registered under the
 	// versioned prefix "/vX.Y" (e.g. "/v1.9/report"). Most routes are.
 	Versioned bool
@@ -69,10 +86,16 @@ func Routes() []Route {
 	return []Route{
 		// CORE
 		{
-			Path: "/", Methods: []string{"GET"}, Versioned: false, Tag: "core",
+			Path: "/", Methods: []string{"GET"}, Access: AccessOwnPage, Versioned: false, Tag: "core",
 			Summary:     "Client status page",
 			Description: "Returns a human-readable HTML status page with the Client PID, version, platform, system ID and the add-on that started it, plus the connected softwares (fetched from /addons/list) with buttons to disconnect a software (/addons/unsubscribe) or quit the Client (/shutdown). Opened from the tray icon's \"Open Client Status\" item. Any non-root path returns 404.",
 			Handler:     "indexHandler",
+		},
+		{
+			Path: "/page/unlock", Methods: []string{"POST"}, Access: AccessOwnPage, Versioned: false, Tag: "core",
+			Summary:     "Get the token for the Client's own page",
+			Description: "Exchanges a one-time code for the Client token. The tray icon opens the status page and the dev dashboard with such a code, valid for one minute.",
+			Handler:     "pageUnlockHandler", RequestType: "PageUnlockData",
 		},
 		{
 			Path: "/network/health", Methods: []string{"GET"}, Versioned: false, Tag: "core",
@@ -99,7 +122,7 @@ func Routes() []Route {
 			Handler:     "ReportUsagesHandler", RequestType: "ReportUsagesData",
 		},
 		{
-			Path: "/shutdown", Methods: []string{"GET", "POST"}, Versioned: true, Tag: "core",
+			Path: "/shutdown", Methods: []string{"POST"}, Versioned: true, Tag: "core",
 			Summary:     "Shut down the Client",
 			Description: "Schedules a graceful exit of the Client process shortly after responding 200 OK.",
 			Handler:     "shutdownHandler",
@@ -111,7 +134,7 @@ func Routes() []Route {
 			Handler:     "DebugNetworkHandler",
 		},
 		{
-			Path: "/dev", Methods: []string{"GET"}, Versioned: true, Tag: "core",
+			Path: "/dev", Methods: []string{"GET"}, Access: AccessOwnPage, Versioned: true, Tag: "core",
 			Summary:     "Developer test dashboard",
 			Description: "Serves a self-contained, same-origin HTML page with buttons to call the Client's endpoints and view their raw JSON responses. Because it is served by the Client itself, requests are same-origin and the settings endpoints (which emit no CORS headers) work directly from the browser. Manual-testing aid, not a production UI.",
 			Handler:     "devDashboardHandler",
@@ -160,7 +183,7 @@ func Routes() []Route {
 
 		// LOGIN / OAUTH2
 		{
-			Path: "/consumer/exchange/", Methods: []string{"GET"}, Versioned: false, Tag: "login",
+			Path: "/consumer/exchange/", Methods: []string{"GET"}, Access: AccessOpen, Versioned: false, Tag: "login",
 			Summary:     "OAuth2 redirect landing",
 			Description: "Browser redirect target after the user logs in on blendkit.com. Validates the OAuth2 code and state query parameters, exchanges the code for tokens and redirects the browser to the server's oauth-landing page. Intentionally unversioned to keep the server-side redirect URL simple.",
 			Handler:     "consumerExchangeHandler",
@@ -237,7 +260,7 @@ func Routes() []Route {
 		{
 			Path: "/run_blender_script", Methods: []string{"POST"}, Versioned: true, Tag: "host-agnostic",
 			Summary:     "Run a Python recipe in headless Blender",
-			Description: "Runs a Python recipe under headless Blender. Used by external embedders (e.g. the Rhino plug-in) and available for the add-on's own background-script needs.",
+			Description: "Runs a Python recipe under headless Blender. The recipe is chosen by script_id from /tools/list; other scripts are not accepted.",
 			Handler:     "runBlenderScriptHandler", RequestType: "RunBlenderScriptData",
 		},
 		{
@@ -373,13 +396,13 @@ func Routes() []Route {
 
 		// WEB BROWSER (bkclient.js)
 		{
-			Path: "/bkclientjs/status", Methods: []string{"GET", "OPTIONS"}, Versioned: true, Tag: "bkclientjs",
+			Path: "/bkclientjs/status", Methods: []string{"GET", "OPTIONS"}, Access: AccessWebsite, Versioned: true, Tag: "bkclientjs",
 			Summary:     "Browser: Client status",
 			Description: "CORS-enabled endpoint used by bkclient.js in the web browser to read the Client version and the list of connected softwares. Supports OPTIONS preflight.",
 			Handler:     "bkclientjsStatusHandler",
 		},
 		{
-			Path: "/bkclientjs/get_asset", Methods: []string{"POST", "OPTIONS"}, Versioned: true, Tag: "bkclientjs",
+			Path: "/bkclientjs/get_asset", Methods: []string{"POST", "OPTIONS"}, Access: AccessWebsite, Versioned: true, Tag: "bkclientjs",
 			Summary:     "Browser: request asset download",
 			Description: "CORS-enabled endpoint used by bkclient.js to ask a connected software to download an asset. Supports OPTIONS preflight.",
 			Handler:     "bkclientjsGetAssetHandler", RequestType: "bkclientjsDownloadData",

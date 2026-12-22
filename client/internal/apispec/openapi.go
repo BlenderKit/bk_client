@@ -50,6 +50,15 @@ func OpenAPI(version string) ([]byte, error) {
 		},
 		"tags":  openAPITags(),
 		"paths": paths,
+		"components": map[string]any{
+			"securitySchemes": map[string]any{
+				"clientToken": map[string]any{
+					"type": "apiKey", "in": "header", "name": "Blendkit-Client-Token",
+					"description": "Token of the running Client, see Authorization in API.md.",
+				},
+			},
+		},
+		"security": []any{map[string]any{"clientToken": []any{}}},
 	}
 
 	return json.MarshalIndent(doc, "", "  ")
@@ -104,6 +113,11 @@ func operation(r Route) map[string]any {
 				},
 			},
 		}
+	}
+
+	if r.Access != AccessToken {
+		op["security"] = []any{}
+		op["x-access"] = string(r.Access)
 	}
 
 	if r.RequiresAPIKey {

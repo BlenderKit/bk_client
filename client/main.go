@@ -339,7 +339,11 @@ func main() {
 	} else if store, err := settings.Open(settingsPath, ClientVersion, settings.Shared{Server: *Server}); err != nil {
 		BKLog.Printf("%v Could not open settings store: %v", EmoWarning, err)
 	} else {
-		SettingsStore = store
+		if err := resetDisallowedServer(store, *Server); err != nil {
+			BKLog.Printf("%s Could not replace the stored server, settings are not used: %v", EmoError, err)
+		} else {
+			SettingsStore = store
+		}
 		BKLog.Printf("%s Settings store ready (v%s, rev %d): %s", EmoOK, ClientVersion, store.Snapshot().Revision, settingsPath)
 	}
 	go clientNetworkHealth.run(ClientAPI, getServer())
@@ -352,11 +356,31 @@ func main() {
 	go monitorAvailableSoftwares()
 	go handleChannels()
 
+	// Show a system tray icon for standalone Clients and for add-on-spawned ones -
+	// so the running Client is always visible and quittable.
+	// The HTTP server runs in a background goroutine and the tray loop owns the main goroutine.
+	go StartClient(newLocalServer(*Port))
+	runTray(fmt.Sprintf("localhost:%s", *Port))
+}
+
+// apiVersion returns the vX.Y prefix under which the versioned routes are served.
+func apiVersion() string {
 	version_parts := strings.Split(ClientVersion, ".")
-	vapi := fmt.Sprintf("v%s.%s", version_parts[0], version_parts[1])
+	return fmt.Sprintf("v%s.%s", version_parts[0], version_parts[1])
+}
+
+// newLocalServer returns the handler which the Client serves on localhost.
+func newLocalServer(port string) http.Handler {
+	return localRequests(newServeMux(), port)
+}
+
+// newServeMux registers every Client route.
+func newServeMux() *http.ServeMux {
+	vapi := apiVersion()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", indexHandler)
 	mux.HandleFunc("/network/health", networkHealthHandler)
+	mux.HandleFunc("/page/unlock", pageUnlockHandler)
 
 	// BASIC functionality
 	mux.HandleFunc("/report", reportHandler)
@@ -516,24 +540,27 @@ func main() {
 	mux.HandleFunc("/"+vapi+"/blender/unsubscribe_addon", blenderUnsubscribeAddonHandler)
 	mux.HandleFunc("/godot/unsubscribe_addon", godotUnsubscribeAddonHandler)
 	mux.HandleFunc("/"+vapi+"/godot/unsubscribe_addon", godotUnsubscribeAddonHandler)
-
-	// Show a system tray icon for standalone Clients and for add-on-spawned ones -
-	// so the running Client is always visible and quittable.
-	// The HTTP server runs in a background goroutine and the tray loop owns the main goroutine.
-	go StartClient(mux)
-	runTray(fmt.Sprintf("localhost:%s", *Port))
+	return mux
 }
 
 // Start Client server on localhost, if this address cannot be used then it falls back to IPv4 127.0.0.1.
 // Function starts server and runs forever. If there is an error, it calls sys.exit().
-func StartClient(mux *http.ServeMux) {
+func StartClient(handler http.Handler) {
 	var addrs = []string{
 		fmt.Sprintf("localhost:%s", *Port),
 		fmt.Sprintf("127.0.0.1:%s", *Port),
 	}
 	var err error
 	for i, addr := range addrs {
-		err = http.ListenAndServe(addr, mux)
+		var listener net.Listener
+		listener, err = net.Listen("tcp", addr)
+		if err == nil {
+			if tokenErr := storeToken(*Port, clientToken); tokenErr != nil {
+				BKLog.Printf("%s %v", EmoError, tokenErr)
+				os.Exit(rcServerStartOtherError)
+			}
+			err = http.Serve(listener, handler)
+		}
 		if err == nil {
 			BKLog.Printf("%s Server finished %s\n", EmoOK, addr)
 			return
@@ -3457,6 +3484,9 @@ func PackBlendFile(data AssetUploadRequestData, metadata AssetsCreateResponse, i
 			if err != nil {
 				log.Fatal(err)
 			}
+			if err := checkBlenderExecutable(export_data.BinaryPath); err != nil {
+				return files, err
+			}
 			log.Println("Running asset packing")
 			cmd := exec.Command(
 				export_data.BinaryPath,
@@ -3860,19 +3890,7 @@ func bkclientjsGetAssetHandler(w http.ResponseWriter, r *http.Request) {
 // If origin is allowed
 func allowOrigin(w http.ResponseWriter, r *http.Request) bool {
 	origin := r.Header.Get("Origin")
-	if origin == "" {
-		return false
-	}
-	u, err := url.Parse(origin)
-	if err != nil {
-		return false
-	}
-
-	host := strings.ToLower(u.Hostname())
-	allowed := host == "blendkit.com" ||
-		strings.HasSuffix(host, ".blendkit.com") ||
-		host == "localhost"
-
+	allowed := isWebsiteOrigin(origin)
 	if allowed {
 		w.Header().Set("Access-Control-Allow-Origin", origin) // reflect exact origin
 		w.Header().Set("Vary", "Origin")                      // important for caches

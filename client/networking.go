@@ -54,7 +54,7 @@ func GetHTTPClient(transport *http.Transport, tlsConfig *tls.Config, proxy func(
 	transport.Proxy = proxy
 
 	return &http.Client{
-		Transport: transport,
+		Transport: serviceTransport{transport},
 		Timeout:   timeout,
 	}
 }

@@ -106,6 +106,10 @@ func setSettingsHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Server must be an HTTP(S) base URL without credentials, query or fragment", http.StatusBadRequest)
 			return
 		}
+		if !isAllowedServer(server) {
+			http.Error(w, "Server must be a Blendkit or local address. Start the Client with --server to use another one.", http.StatusBadRequest)
+			return
+		}
 		data.Server = &server
 	}
 
@@ -238,6 +242,12 @@ func setExecutableHandler(w http.ResponseWriter, r *http.Request) {
 	if data.Path == "" {
 		http.Error(w, "Missing required field: path", http.StatusBadRequest)
 		return
+	}
+	if data.Name == "blender" {
+		if err := checkBlenderExecutable(data.Path); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 	}
 
 	snap, err := SettingsStore.SetExecutable(data.Name, settings.Executable{

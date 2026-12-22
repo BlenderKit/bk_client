@@ -466,7 +466,6 @@ func UnpackAsset(
 	}
 	blenderUserScripts := filepath.Dir(filepath.Dir(addonDir)) // e.g.: /Users/username/Library/Application Support/Blender/4.1/scripts"
 	unpackScriptPath := filepath.Join(addonDir, "unpack_asset_bg.py")
-	dataFile := filepath.Join(os.TempDir(), "resdata.json")
 
 	process_data := map[string]interface{}{
 		"fpath":      blendPath,
@@ -481,7 +480,19 @@ func UnpackAsset(
 	if err != nil {
 		return err
 	}
-	err = os.WriteFile(dataFile, jsonData, 0644)
+	if err := checkBlenderExecutable(binaryPath); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp("", "blendkit_unpack_*.json") // Unpacking can run in parallel.
+	if err != nil {
+		return err
+	}
+	dataFile := file.Name()
+	defer os.Remove(dataFile)
+	_, err = file.Write(jsonData)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
 	if err != nil {
 		return err
 	}

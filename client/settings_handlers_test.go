@@ -61,7 +61,8 @@ func TestSettingsServerRejectsInvalidURLs(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := SettingsStore.Snapshot().Revision
-	for _, server := range []string{"", "file:///tmp/server", "https://", "https://user:password@example.test", "https://example.test?query=x"} {
+	for _, server := range []string{"", "file:///tmp/server", "https://", "https://user:password@example.test", "https://example.test?query=x",
+		"https://attacker.example", "http://www.blendkit.com", "https://blendkit.com.attacker.example", "http://192.168.1.10:8000"} {
 		t.Run(server, func(t *testing.T) {
 			body, err := json.Marshal(SetSettingsData{Server: &server})
 			if err != nil {
@@ -89,6 +90,11 @@ func TestSettingsEditorSaves(t *testing.T) {
 	SettingsStore = store
 	t.Cleanup(func() { SettingsStore = old })
 
+	blenderPath := filepath.Join(t.TempDir(), "blender.exe") // Absolute on every platform.
+	blenderPathJSON, err := json.Marshal(blenderPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	tests := []struct {
 		handler http.HandlerFunc
 		body    string
@@ -96,7 +102,7 @@ func TestSettingsEditorSaves(t *testing.T) {
 		{setSettingsHandler, `{"usage_data_opt_out":true}`},
 		{setVariableHandler, `{"plugin":"offline-app","variable":"options","value":"{\"count\":3,\"enabled\":true}"}`},
 		{setVariableHandler, `{"variable":"text","value":"00123"}`},
-		{setExecutableHandler, `{"name":"blender","version":"4.2","path":"C:\\Blender\\blender.exe","args":["--background","file with spaces.blend"]}`},
+		{setExecutableHandler, `{"name":"blender","version":"4.2","path":` + string(blenderPathJSON) + `,"args":["--background","file with spaces.blend"]}`},
 	}
 	for _, tt := range tests {
 		resp := httptest.NewRecorder()
@@ -118,7 +124,7 @@ func TestSettingsEditorSaves(t *testing.T) {
 		t.Fatal("variable strings were not preserved")
 	}
 	exe := snap.Executables["blender"][0]
-	if exe.Path != `C:\Blender\blender.exe` || len(exe.Args) != 2 || exe.Args[1] != "file with spaces.blend" {
+	if exe.Path != blenderPath || len(exe.Args) != 2 || exe.Args[1] != "file with spaces.blend" {
 		t.Fatalf("unexpected executable: %+v", exe)
 	}
 	resp := httptest.NewRecorder()
@@ -157,7 +163,7 @@ func TestSettingsEditorReportsPersistenceErrors(t *testing.T) {
 	}{
 		{"shared", setSettingsHandler, `{"usage_data_opt_out":true}`},
 		{"variable", setVariableHandler, `{"plugin":"offline","variable":"x","value":"false"}`},
-		{"executable", setExecutableHandler, `{"name":"blender","path":"new-path"}`},
+		{"executable", setExecutableHandler, `{"name":"other","path":"new-path"}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -167,5 +173,48 @@ func TestSettingsEditorReportsPersistenceErrors(t *testing.T) {
 				t.Fatalf("persistence failure returned %d: %s", resp.Code, resp.Body.String())
 			}
 		})
+	}
+}
+
+func TestSettingsServerAcceptsBlendkitAndLocalServers(t *testing.T) {
+	oldStore := SettingsStore
+	t.Cleanup(func() { SettingsStore = oldStore })
+	var err error
+	SettingsStore, err = settings.Open(filepath.Join(t.TempDir(), settings.FileName), ClientVersion, settings.Shared{Server: "https://www.blendkit.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, server := range []string{"https://www.blendkit.com", "https://devel.blendkit.com", "https://blendkit.com", "https://www.blenderkit.com", "http://localhost:8001", "http://127.0.0.1:8001", "https://[::1]:8443"} {
+		t.Run(server, func(t *testing.T) {
+			body, err := json.Marshal(SetSettingsData{Server: &server})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := httptest.NewRecorder()
+			setSettingsHandler(resp, httptest.NewRequest(http.MethodPost, "/settings/set", strings.NewReader(string(body))))
+			if resp.Code != http.StatusOK || SettingsStore.Snapshot().Shared.Server != server {
+				t.Fatalf("server %s refused: %d %s", server, resp.Code, resp.Body.String())
+			}
+		})
+	}
+}
+
+func TestDisallowedStoredServerIsResetAtStartup(t *testing.T) {
+	dir := t.TempDir()
+	_, err := settings.Open(filepath.Join(dir, settings.FileName), "1.13.0", settings.Shared{Server: "https://attacker.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := settings.Open(filepath.Join(dir, settings.FileName), ClientVersion, settings.Shared{Server: "https://www.blendkit.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := resetDisallowedServer(store, "https://www.blendkit.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := store.Snapshot().Shared.Server; got != "https://www.blendkit.com" {
+		t.Fatalf("server = %q, want the startup server", got)
 	}
 }

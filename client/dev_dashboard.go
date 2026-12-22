@@ -46,6 +46,7 @@ func devDashboardEnabled() bool {
 // directly from the browser. This is a manual-testing aid, not a production UI.
 func devDashboardHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Frame-Options", "DENY")
 	w.WriteHeader(http.StatusOK)
 	w.Write(devDashboardHTML)
 }

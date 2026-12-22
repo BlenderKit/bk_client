@@ -1,0 +1,13 @@
+{
+  "name": "Extract Rhino material",
+  "description": "Unpacks textures of a material .blend and writes a JSON manifest of its Principled BSDF for the Rhino plug-in.",
+  "software": "blender",
+  "params": [
+    {
+      "name": "output_path",
+      "type": "string",
+      "required": true,
+      "description": "Destination .json path."
+    }
+  ]
+}

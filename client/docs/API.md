@@ -2,7 +2,7 @@
 
 > Generated from `internal/apispec` by `cmd/apidocgen`. Do not edit by hand.
 
-**Client version:** `1.13.22`
+**Client version:** `1.14.0`
 
 The Client is a local HTTP server (default port **62485**) that bridges Blendkit DCC add-ons (Blender, Godot, and embedders such as Maya and Rhino) with the Blendkit web service.
 
@@ -10,133 +10,154 @@ Most endpoints are registered twice: once under the bare path (e.g. `/report`) a
 
 A machine-readable [OpenAPI 3.1 spec](openapi.json) is generated alongside this file. Import it into Postman/Insomnia, render it with Swagger UI/Redoc, or generate client SDKs from it.
 
+## Authorization
+
+The Client generates a random token at each start. Requests have to carry it in the
+`Blendkit-Client-Token` header, unless the endpoint has another access listed below.
+Other requests are answered with 401.
+
+The token is in a file readable only by the user, named by the port of the Client:
+
+1. `<client directory>/tokens/<port>`, where the client directory is
+   `%LOCALAPPDATA%\blendkit_client` on Windows and `$XDG_DATA_HOME/blendkit_client`
+   (by default `~/.local/share/blendkit_client`) elsewhere
+2. `<temporary directory>/blendkit_client/tokens/<port>`, used when the former is not
+   writable. The temporary directory is `%TEMP%` on Windows, `$TMPDIR` on macOS and
+   `$XDG_RUNTIME_DIR` elsewhere.
+
+Read the file for each request, as the token changes when the Client restarts.
+
+The body of a POST request has to have the `application/json` content type, optionally
+with a charset. Other types are answered with 415.
+
 ## Endpoints by group
 
 ### core
 
-| Method | Path | Versioned | Auth | Summary | Request body |
-|---|---|:---:|:---:|---|---|
-| GET | `/` |  |  | Client status page | — |
-| GET | `/network/health` |  |  | Network reachability status | — |
-| POST | `/report` | ✓ |  | Poll for tasks | `GetReportData` |
-| POST | `/report_event` | ✓ |  | Report a telemetry event | `ReportEventData` |
-| POST | `/report_usages` | ✓ |  | Report the assets present in a file at a save or a render | `ReportUsagesData` |
-| GET, POST | `/shutdown` | ✓ |  | Shut down the Client | — |
-| GET | `/debug` | ✓ |  | Network/debug diagnostics | — |
-| GET | `/dev` | ✓ |  | Developer test dashboard | — |
+| Method | Path | Access | Versioned | API key | Summary | Request body |
+|---|---|---|:---:|:---:|---|---|
+| GET | `/` | own page |  |  | Client status page | — |
+| POST | `/page/unlock` | own page |  |  | Get the token for the Client's own page | `PageUnlockData` |
+| GET | `/network/health` | token |  |  | Network reachability status | — |
+| POST | `/report` | token | ✓ |  | Poll for tasks | `GetReportData` |
+| POST | `/report_event` | token | ✓ |  | Report a telemetry event | `ReportEventData` |
+| POST | `/report_usages` | token | ✓ |  | Report the assets present in a file at a save or a render | `ReportUsagesData` |
+| POST | `/shutdown` | token | ✓ |  | Shut down the Client | — |
+| GET | `/debug` | token | ✓ |  | Network/debug diagnostics | — |
+| GET | `/dev` | own page | ✓ |  | Developer test dashboard | — |
 
 ### settings
 
-| Method | Path | Versioned | Auth | Summary | Request body |
-|---|---|:---:|:---:|---|---|
-| GET, POST | `/settings/get` | ✓ |  | Get Client settings | — |
-| POST | `/settings/set` | ✓ |  | Change shared settings | `SetSettingsData` |
-| POST | `/settings/set_variable` | ✓ |  | Store a variable | `SetVariableData` |
-| GET | `/executable/list` | ✓ |  | List stored executables | — |
-| GET | `/executable/get` | ✓ |  | Get stored executables | — |
-| POST | `/executable/set` | ✓ |  | Store an executable | `SetExecutableData` |
+| Method | Path | Access | Versioned | API key | Summary | Request body |
+|---|---|---|:---:|:---:|---|---|
+| GET, POST | `/settings/get` | token | ✓ |  | Get Client settings | — |
+| POST | `/settings/set` | token | ✓ |  | Change shared settings | `SetSettingsData` |
+| POST | `/settings/set_variable` | token | ✓ |  | Store a variable | `SetVariableData` |
+| GET | `/executable/list` | token | ✓ |  | List stored executables | — |
+| GET | `/executable/get` | token | ✓ |  | Get stored executables | — |
+| POST | `/executable/set` | token | ✓ |  | Store an executable | `SetExecutableData` |
 
 ### login
 
-| Method | Path | Versioned | Auth | Summary | Request body |
-|---|---|:---:|:---:|---|---|
-| GET | `/consumer/exchange/` |  |  | OAuth2 redirect landing | — |
-| POST | `/refresh_token` | ✓ |  | Refresh access token | `RefreshTokenData` |
-| POST | `/oauth2/verification_data` | ✓ |  | Store OAuth2 PKCE session | `OAuth2VerificationData` |
-| POST | `/oauth2/logout` | ✓ | 🔑 | Log out / revoke tokens | `RefreshTokenData` |
+| Method | Path | Access | Versioned | API key | Summary | Request body |
+|---|---|---|:---:|:---:|---|---|
+| GET | `/consumer/exchange/` | open |  |  | OAuth2 redirect landing | — |
+| POST | `/refresh_token` | token | ✓ |  | Refresh access token | `RefreshTokenData` |
+| POST | `/oauth2/verification_data` | token | ✓ |  | Store OAuth2 PKCE session | `OAuth2VerificationData` |
+| POST | `/oauth2/logout` | token | ✓ | 🔑 | Log out / revoke tokens | `RefreshTokenData` |
 
 ### assets
 
-| Method | Path | Versioned | Auth | Summary | Request body |
-|---|---|:---:|:---:|---|---|
-| POST | `/assets/search` | ✓ |  | Search assets | `SearchTaskData` |
-| POST | `/assets/download` | ✓ |  | Download an asset | `DownloadData` |
-| POST | `/assets/download_prxc` | ✓ |  | Download a proxy collection asset | `DownloadPrxcData` |
-| POST | `/assets/upload` | ✓ | 🔑 | Upload an asset | `AssetUploadRequestData` |
-| POST | `/assets/cancel_download` | ✓ |  | Cancel a download | `CancelDownloadData` |
+| Method | Path | Access | Versioned | API key | Summary | Request body |
+|---|---|---|:---:|:---:|---|---|
+| POST | `/assets/search` | token | ✓ |  | Search assets | `SearchTaskData` |
+| POST | `/assets/download` | token | ✓ |  | Download an asset | `DownloadData` |
+| POST | `/assets/download_prxc` | token | ✓ |  | Download a proxy collection asset | `DownloadPrxcData` |
+| POST | `/assets/upload` | token | ✓ | 🔑 | Upload an asset | `AssetUploadRequestData` |
+| POST | `/assets/cancel_download` | token | ✓ |  | Cancel a download | `CancelDownloadData` |
 
 ### addons
 
-| Method | Path | Versioned | Auth | Summary | Request body |
-|---|---|:---:|:---:|---|---|
-| GET, POST | `/addons/list` | ✓ |  | List subscribed add-ons | — |
-| POST | `/addons/unsubscribe` | ✓ |  | Unsubscribe an add-on | `ReportData` |
+| Method | Path | Access | Versioned | API key | Summary | Request body |
+|---|---|---|:---:|:---:|---|---|
+| GET, POST | `/addons/list` | token | ✓ |  | List subscribed add-ons | — |
+| POST | `/addons/unsubscribe` | token | ✓ |  | Unsubscribe an add-on | `ReportData` |
 
 ### host-agnostic
 
-| Method | Path | Versioned | Auth | Summary | Request body |
-|---|---|:---:|:---:|---|---|
-| POST | `/run_blender_script` | ✓ |  | Run a Python recipe in headless Blender | `RunBlenderScriptData` |
-| GET | `/tools/list` | ✓ |  | List bundled tools | — |
-| POST | `/tools/run` | ✓ |  | Run a bundled tool | `RunBlenderScriptData` |
+| Method | Path | Access | Versioned | API key | Summary | Request body |
+|---|---|---|:---:|:---:|---|---|
+| POST | `/run_blender_script` | token | ✓ |  | Run a Python recipe in headless Blender | `RunBlenderScriptData` |
+| GET | `/tools/list` | token | ✓ |  | List bundled tools | — |
+| POST | `/tools/run` | token | ✓ |  | Run a bundled tool | `RunBlenderScriptData` |
 
 ### profiles
 
-| Method | Path | Versioned | Auth | Summary | Request body |
-|---|---|:---:|:---:|---|---|
-| POST | `/profiles/download_gravatar_image` | ✓ |  | Download gravatar image | `FetchGravatarData` |
-| POST | `/profiles/get_user_profile` | ✓ | 🔑 | Get user profile | `MinimalTaskData` |
+| Method | Path | Access | Versioned | API key | Summary | Request body |
+|---|---|---|:---:|:---:|---|---|
+| POST | `/profiles/download_gravatar_image` | token | ✓ |  | Download gravatar image | `FetchGravatarData` |
+| POST | `/profiles/get_user_profile` | token | ✓ | 🔑 | Get user profile | `MinimalTaskData` |
 
 ### comments
 
-| Method | Path | Versioned | Auth | Summary | Request body |
-|---|---|:---:|:---:|---|---|
-| POST | `/comments/get_comments` | ✓ |  | Get asset comments | `GetCommentsData` |
-| POST | `/comments/create_comment` | ✓ | 🔑 | Create a comment | `CreateCommentData` |
-| POST | `/comments/feedback_comment` | ✓ | 🔑 | Like/dislike a comment | `FeedbackCommentTaskData` |
-| POST | `/comments/mark_comment_private` | ✓ | 🔑 | Toggle comment privacy | `MarkCommentPrivateTaskData` |
+| Method | Path | Access | Versioned | API key | Summary | Request body |
+|---|---|---|:---:|:---:|---|---|
+| POST | `/comments/get_comments` | token | ✓ |  | Get asset comments | `GetCommentsData` |
+| POST | `/comments/create_comment` | token | ✓ | 🔑 | Create a comment | `CreateCommentData` |
+| POST | `/comments/feedback_comment` | token | ✓ | 🔑 | Like/dislike a comment | `FeedbackCommentTaskData` |
+| POST | `/comments/mark_comment_private` | token | ✓ | 🔑 | Toggle comment privacy | `MarkCommentPrivateTaskData` |
 
 ### notifications
 
-| Method | Path | Versioned | Auth | Summary | Request body |
-|---|---|:---:|:---:|---|---|
-| POST | `/notifications/mark_notification_read` | ✓ | 🔑 | Mark notification read | `MarkNotificationReadTaskData` |
+| Method | Path | Access | Versioned | API key | Summary | Request body |
+|---|---|---|:---:|:---:|---|---|
+| POST | `/notifications/mark_notification_read` | token | ✓ | 🔑 | Mark notification read | `MarkNotificationReadTaskData` |
 
 ### ratings
 
-| Method | Path | Versioned | Auth | Summary | Request body |
-|---|---|:---:|:---:|---|---|
-| POST | `/ratings/get_bookmarks` | ✓ | 🔑 | Get bookmarks | `MinimalTaskData` |
-| POST | `/ratings/get_rating` | ✓ | 🔑 | Get asset rating | `GetRatingData` |
-| POST | `/ratings/send_rating` | ✓ | 🔑 | Send asset rating | `SendRatingData` |
-| POST | `/ratings/get_not_used_reasons` | ✓ | 🔑 | Get not-used reasons | `MinimalTaskData` |
-| POST | `/ratings/get_didnt_use` | ✓ | 🔑 | Get didn't-use flag | `GetDidntUseData` |
-| POST | `/ratings/send_didnt_use` | ✓ | 🔑 | Set or clear didn't-use flag | `SendDidntUseData` |
+| Method | Path | Access | Versioned | API key | Summary | Request body |
+|---|---|---|:---:|:---:|---|---|
+| POST | `/ratings/get_bookmarks` | token | ✓ | 🔑 | Get bookmarks | `MinimalTaskData` |
+| POST | `/ratings/get_rating` | token | ✓ | 🔑 | Get asset rating | `GetRatingData` |
+| POST | `/ratings/send_rating` | token | ✓ | 🔑 | Send asset rating | `SendRatingData` |
+| POST | `/ratings/get_not_used_reasons` | token | ✓ | 🔑 | Get not-used reasons | `MinimalTaskData` |
+| POST | `/ratings/get_didnt_use` | token | ✓ | 🔑 | Get didn't-use flag | `GetDidntUseData` |
+| POST | `/ratings/send_didnt_use` | token | ✓ | 🔑 | Set or clear didn't-use flag | `SendDidntUseData` |
 
 ### wrappers
 
-| Method | Path | Versioned | Auth | Summary | Request body |
-|---|---|:---:|:---:|---|---|
-| POST | `/wrappers/get_download_url` | ✓ |  | Resolve asset download URL | `DownloadData` |
-| POST | `/wrappers/complete_upload_file_blocking` | ✓ | 🔑 | Complete a file upload (blocking) | `CompleteUploadFileBlockingData` |
-| POST | `/wrappers/blocking_file_download` | ✓ |  | Download a file (blocking) | `BlockingFileDownloadTaskData` |
-| POST | `/wrappers/blocking_request` | ✓ |  | Proxy a blocking HTTP request | `BlockingRequestData` |
-| POST | `/wrappers/nonblocking_request` | ✓ |  | Proxy a non-blocking HTTP request | `NonblockingRequestTaskData` |
+| Method | Path | Access | Versioned | API key | Summary | Request body |
+|---|---|---|:---:|:---:|---|---|
+| POST | `/wrappers/get_download_url` | token | ✓ |  | Resolve asset download URL | `DownloadData` |
+| POST | `/wrappers/complete_upload_file_blocking` | token | ✓ | 🔑 | Complete a file upload (blocking) | `CompleteUploadFileBlockingData` |
+| POST | `/wrappers/blocking_file_download` | token | ✓ |  | Download a file (blocking) | `BlockingFileDownloadTaskData` |
+| POST | `/wrappers/blocking_request` | token | ✓ |  | Proxy a blocking HTTP request | `BlockingRequestData` |
+| POST | `/wrappers/nonblocking_request` | token | ✓ |  | Proxy a non-blocking HTTP request | `NonblockingRequestTaskData` |
 
 ### bkclientjs
 
-| Method | Path | Versioned | Auth | Summary | Request body |
-|---|---|:---:|:---:|---|---|
-| GET, OPTIONS | `/bkclientjs/status` | ✓ |  | Browser: Client status | — |
-| POST, OPTIONS | `/bkclientjs/get_asset` | ✓ |  | Browser: request asset download | `bkclientjsDownloadData` |
+| Method | Path | Access | Versioned | API key | Summary | Request body |
+|---|---|---|:---:|:---:|---|---|
+| GET, OPTIONS | `/bkclientjs/status` | website | ✓ |  | Browser: Client status | — |
+| POST, OPTIONS | `/bkclientjs/get_asset` | website | ✓ |  | Browser: request asset download | `bkclientjsDownloadData` |
 
 ### godot
 
-| Method | Path | Versioned | Auth | Summary | Request body |
-|---|---|:---:|:---:|---|---|
-| POST | `/godot/report` | ✓ |  | Poll for tasks (Godot) | `Software` |
+| Method | Path | Access | Versioned | API key | Summary | Request body |
+|---|---|---|:---:|:---:|---|---|
+| POST | `/godot/report` | token | ✓ |  | Poll for tasks (Godot) | `Software` |
 
 ### deprecated
 
-| Method | Path | Versioned | Auth | Summary | Request body |
-|---|---|:---:|:---:|---|---|
-| POST | `/blender/asset_search` | ✓ |  | Search assets (deprecated) | `SearchTaskData` |
-| POST | `/blender/asset_download` | ✓ |  | Download an asset (deprecated) | `DownloadData` |
-| POST | `/blender/asset_prxc_download` | ✓ |  | Download a proxy collection asset (deprecated) | `DownloadPrxcData` |
-| POST | `/blender/asset_upload` | ✓ | 🔑 | Upload an asset (deprecated) | `AssetUploadRequestData` |
-| POST | `/blender/cancel_download` | ✓ |  | Cancel a download (deprecated) | `CancelDownloadData` |
-| POST | `/blender/unsubscribe_addon` | ✓ |  | Unsubscribe a Blender add-on (deprecated) | `ReportData` |
-| POST | `/godot/unsubscribe_addon` | ✓ |  | Unsubscribe the Godot add-on (deprecated) | `ReportData` |
+| Method | Path | Access | Versioned | API key | Summary | Request body |
+|---|---|---|:---:|:---:|---|---|
+| POST | `/blender/asset_search` | token | ✓ |  | Search assets (deprecated) | `SearchTaskData` |
+| POST | `/blender/asset_download` | token | ✓ |  | Download an asset (deprecated) | `DownloadData` |
+| POST | `/blender/asset_prxc_download` | token | ✓ |  | Download a proxy collection asset (deprecated) | `DownloadPrxcData` |
+| POST | `/blender/asset_upload` | token | ✓ | 🔑 | Upload an asset (deprecated) | `AssetUploadRequestData` |
+| POST | `/blender/cancel_download` | token | ✓ |  | Cancel a download (deprecated) | `CancelDownloadData` |
+| POST | `/blender/unsubscribe_addon` | token | ✓ |  | Unsubscribe a Blender add-on (deprecated) | `ReportData` |
+| POST | `/godot/unsubscribe_addon` | token | ✓ |  | Unsubscribe the Godot add-on (deprecated) | `ReportData` |
 
 ## Endpoint details
 
@@ -147,6 +168,13 @@ A machine-readable [OpenAPI 3.1 spec](openapi.json) is generated alongside this 
 Returns a human-readable HTML status page with the Client PID, version, platform, system ID and the add-on that started it, plus the connected softwares (fetched from /addons/list) with buttons to disconnect a software (/addons/unsubscribe) or quit the Client (/shutdown). Opened from the tray icon's "Open Client Status" item. Any non-root path returns 404.
 
 - **Handler:** `indexHandler`
+
+#### `POST /page/unlock`
+
+Exchanges a one-time code for the Client token. The tray icon opens the status page and the dev dashboard with such a code, valid for one minute.
+
+- **Handler:** `pageUnlockHandler`
+- **Request body:** JSON `PageUnlockData` (Go struct in package main)
 
 #### `GET /network/health`
 
@@ -178,7 +206,7 @@ Forwards the `report` field untouched to the server's /api/v1/scene_save_reports
 - **Versioned alias:** `/vX.Y/report_usages`
 - **Request body:** JSON `ReportUsagesData` (Go struct in package main)
 
-#### `GET / POST /shutdown`
+#### `POST /shutdown`
 
 Schedules a graceful exit of the Client process shortly after responding 200 OK.
 
@@ -346,7 +374,7 @@ Cancels all running tasks for the calling app and removes it from the Client's t
 
 #### `POST /run_blender_script`
 
-Runs a Python recipe under headless Blender. Used by external embedders (e.g. the Rhino plug-in) and available for the add-on's own background-script needs.
+Runs a Python recipe under headless Blender. The recipe is chosen by script_id from /tools/list; other scripts are not accepted.
 
 - **Handler:** `runBlenderScriptHandler`
 - **Versioned alias:** `/vX.Y/run_blender_script`

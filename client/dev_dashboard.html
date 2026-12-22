@@ -71,6 +71,27 @@
   <div id="cards"></div>
 
 <script>
+// The tray opens this page with a one-time code, exchanged here for the Client token.
+const TOKEN_KEY = "blendkit-client-token";
+async function unlock() {
+  const code = new URLSearchParams(location.hash.slice(1)).get("code");
+  if (!code) return;
+  history.replaceState(null, "", location.pathname);
+  const resp = await fetch("/page/unlock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+  if (resp.ok) sessionStorage.setItem(TOKEN_KEY, (await resp.json()).token);
+}
+
+async function callClient(path, options = {}) {
+  const headers = { ...options.headers, "Blendkit-Client-Token": sessionStorage.getItem(TOKEN_KEY) || "" };
+  const resp = await fetch(path, { ...options, headers });
+  if (resp.status === 401) throw new Error("Open this page from the Blendkit tray icon to see and change the Client.");
+  return resp;
+}
+
 const BASE = location.origin;
 document.getElementById("base").textContent = BASE;
 
@@ -163,7 +184,7 @@ async function send(req, bodyArea, result) {
   }
   const started = performance.now();
   try {
-    const resp = await fetch(BASE + req.path, opts);
+    const resp = await callClient(BASE + req.path, opts);
     const ms = (performance.now() - started).toFixed(0);
     const text = await resp.text();
     let pretty = text;
@@ -192,6 +213,8 @@ function escapeHtml(s) {
 const cardObjs = REQUESTS.map(buildCard);
 const container = document.getElementById("cards");
 for (const o of cardObjs) container.append(o.card);
+
+unlock().catch(() => {});
 
 document.getElementById("runAll").addEventListener("click", async () => {
   for (const o of cardObjs) {
