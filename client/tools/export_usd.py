@@ -45,7 +45,7 @@ from typing import Any
 
 import bpy  # type: ignore[import-not-found]
 
-EXPORT_FORMAT_VERSION = 5
+EXPORT_FORMAT_VERSION = 6
 """Version of the exported USD layout, written next to it in ``<stem>.export.json``.
 
 Bump it when an export change means cached exports must be redone; callers
@@ -60,6 +60,9 @@ new export (the Client reuses any existing output file).
   ``BasisCurves`` whose radius became metre-wide ribbons.
 - 5: the UsdPreviewSurface no longer uses mix masks as colours or bump heights
   as normal maps.
+- 6: objects sharing a multi-material mesh all keep their parts, bump-only
+  displacement no longer moves the surface, Hue/Saturation/Value and Blackbody
+  keep their colours, sRGB textures are tagged and glass is exported as glass.
 """
 
 
@@ -287,6 +290,86 @@ def _flatten_material_node_groups() -> None:
             log(f"flatten: {n} group(s) in material {mat.name!r}")
             total += n
     log(f"flatten: total groups expanded = {total}")
+
+
+def _surface_shaders(socket: Any, seen: set | None = None) -> list:
+    """Return the shader nodes upstream of *socket*, seeing through Mix and Add Shader."""
+    seen = set() if seen is None else seen
+    found = []
+    for link in socket.links:
+        node = link.from_node
+        if node.name in seen:
+            continue
+        seen.add(node.name)
+        if node.type in ("MIX_SHADER", "ADD_SHADER", "REROUTE"):
+            for upstream in node.inputs:
+                found += _surface_shaders(upstream, seen)
+        else:
+            found.append(node)
+    return found
+
+
+def _convert_glass_shaders() -> int:
+    """Replace Glass and Refraction shaders with a transmissive Principled BSDF.
+
+    Neither the MaterialX nor the UsdPreviewSurface export knows those shaders
+    and would write a grey opaque surface. A Mix with Transparent, the usual way
+    to make cheap window glass, is reduced to its glass. Materials that also use
+    a Principled BSDF are left alone, as that one is exported.
+
+    Returns:
+        How many materials were changed.
+    """
+    changed = 0
+    for material in bpy.data.materials:
+        tree = material.node_tree
+        if tree is None:
+            continue
+        outputs = [node for node in tree.nodes if node.type == "OUTPUT_MATERIAL"]
+        output = next((node for node in outputs if node.is_active_output), None)
+        if output is None:
+            continue
+        shaders = _surface_shaders(output.inputs["Surface"])
+        glass = next((node for node in shaders if node.type in ("BSDF_GLASS", "BSDF_REFRACTION")), None)
+        if glass is None or any(node.type == "BSDF_PRINCIPLED" for node in shaders):
+            continue
+        shader = tree.nodes.new("ShaderNodeBsdfPrincipled")
+        shader.inputs["Transmission Weight"].default_value = 1.0
+        for source, target in (
+            ("Color", "Base Color"),
+            ("Roughness", "Roughness"),
+            ("IOR", "IOR"),
+            ("Normal", "Normal"),
+        ):
+            socket = glass.inputs[source]
+            if socket.links:
+                tree.links.new(socket.links[0].from_socket, shader.inputs[target])
+            elif source != "Normal":
+                shader.inputs[target].default_value = socket.default_value
+        tree.links.new(shader.outputs["BSDF"], output.inputs["Surface"])
+        changed += 1
+        log(f"glass: {material.name!r} exported as a transmissive Principled BSDF")
+    return changed
+
+
+def _drop_bump_only_displacement() -> int:
+    """Unlink displacement that Blender only shades as a bump; return the material count.
+
+    ``wm.usd_export`` ignores the material's displacement method, so viewers
+    would move the surface of materials set to "Bump Only".
+    """
+    changed = 0
+    for material in bpy.data.materials:
+        tree = material.node_tree
+        if tree is None or getattr(material, "displacement_method", "") != "BUMP":
+            continue
+        links = [
+            link for node in tree.nodes if node.type == "OUTPUT_MATERIAL" for link in node.inputs["Displacement"].links
+        ]
+        for link in links:
+            tree.links.remove(link)
+        changed += bool(links)
+    return changed
 
 
 def _rename_shader_nodes_to_material() -> None:
@@ -725,6 +808,9 @@ def _split_meshes_by_material() -> None:
     split_count = 0
     for obj in mesh_objs:
         n_slots = len(obj.material_slots)
+        if obj.data.users > 1:
+            # Separating edits the mesh itself, so other objects using it would lose the split-off parts.
+            obj.data = obj.data.copy()
         try:
             for o in bpy.context.scene.objects:
                 with contextlib.suppress(Exception):
@@ -1999,8 +2085,16 @@ def export_materialx_sidecar(out_usd: str, *, normal_map_target: str = "preserve
     total = len(materials)
     log(f"mtlx: exporting {total} material(s) -> {mtlx_dir}")
     exported = 0
+    used_names: set[str] = set()
     for i, mat in enumerate(materials):
-        fname = f"{_safe_filename(mat.name)}.mtlx"
+        # "Glass" and "glass" are one file on Windows and macOS.
+        stem = base = _safe_filename(mat.name)
+        suffix = 1
+        while stem.lower() in used_names:
+            suffix += 1
+            stem = f"{base}_{suffix}"
+        used_names.add(stem.lower())
+        fname = f"{stem}.mtlx"
         out_path = os.path.join(mtlx_dir, fname)
         entry: dict = {
             "name": mat.name,
@@ -2391,6 +2485,7 @@ def export_to_usd(
 
     status("Flattening materials")
     _flatten_material_node_groups()
+    _convert_glass_shaders()
     progress(0.45, "Flattened materials")
 
     if normal_map_target == "unreal":
@@ -2419,6 +2514,8 @@ def export_to_usd(
                 raise RuntimeError(f"Required Unreal MaterialX export failed: {exc}") from exc
             log(f"mtlx: sidecar export failed (non-fatal): {exc}")
         progress(0.60, "MaterialX exported")
+
+    _drop_bump_only_displacement()
 
     # NOTE: intentionally do NOT re-save the .blend here. unpack_textures()
     # already wrote the images to disk and repointed the in-memory image

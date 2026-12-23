@@ -117,6 +117,15 @@ class _Links:
         socket.is_linked = True
 
 
+_PRINCIPLED_INPUTS = {
+    "Base Color": (1, 0, 0, 1),
+    "Roughness": 0.1,
+    "IOR": 1.4,
+    "Normal": None,
+    "Transmission Weight": 1.0,
+}
+
+
 class PreviewTextureTest(unittest.TestCase):
     """The image each UsdPreviewSurface input gets from a Blender node graph."""
 
@@ -179,6 +188,86 @@ class PreviewTextureTest(unittest.TestCase):
             self._simplify(Base_Color=self.albedo, Roughness=invert, Normal=normal_map),
             (0, {"Base Color": "albedo", "Roughness": "invert", "Normal": "normal_map"}),
         )
+
+
+class SplitSharedMeshTest(unittest.TestCase):
+    """Objects sharing one multi-material mesh."""
+
+    def test_shared_mesh_is_copied_before_the_split(self) -> None:
+        """Separating one object must not take parts away from the others."""
+        recipe = _load_recipe()
+        recipe.log = lambda _msg: None
+        first, second = (_mesh_object(name, ["Rubber", "Chrome"], [0, 1]) for name in ("Wheel", "Wheel.001"))
+        shared = second.data = first.data
+        for obj in (first, second):
+            obj.modifiers, obj.parent, obj.parent_type = [], None, "OBJECT"
+        shared.users = 2
+
+        def copy() -> SimpleNamespace:
+            shared.users -= 1
+            return SimpleNamespace(users=1, polygons=_Polygons(shared.polygons), materials=_Materials(shared.materials))
+
+        shared.copy = copy
+        context = mock.MagicMock()
+        context.scene.objects = [first, second]
+        with mock.patch.object(recipe, "bpy", SimpleNamespace(context=context, ops=mock.MagicMock())):
+            recipe._split_meshes_by_material()  # noqa: SLF001
+        self.assertIsNot(first.data, shared)
+        self.assertIs(second.data, shared)
+
+
+class SurfaceConversionTest(unittest.TestCase):
+    """Materials changed before the export because USD and MaterialX cannot express them."""
+
+    def setUp(self) -> None:
+        """Load the recipe with logging silenced."""
+        self.recipe = _load_recipe()
+        self.recipe.log = lambda _msg: None
+
+    def _material(self, surface: SimpleNamespace, **attrs: object) -> SimpleNamespace:
+        """Return a material whose output shows *surface*."""
+        output = _node("OUTPUT_MATERIAL", "output", {"Surface": surface, "Displacement": _node("DISPLACEMENT", "d")})
+        output.is_active_output = True
+        for socket in output.inputs:
+            for link in socket.links:
+                link.from_node = link.from_socket.node
+        nodes = mock.MagicMock()
+        nodes.__iter__.side_effect = lambda: iter([output])
+        material = SimpleNamespace(name="m", node_tree=SimpleNamespace(nodes=nodes, links=_Links()), **attrs)
+        self.recipe.bpy = SimpleNamespace(data=SimpleNamespace(materials=[material]))
+        return material
+
+    def _glass_mix(self, other: str) -> SimpleNamespace:
+        glass = _node("BSDF_GLASS", "glass", {"Color": (1, 0, 0, 1), "Roughness": 0.1, "IOR": 1.4, "Normal": (0, 0, 0)})
+        mix = _node("MIX_SHADER", "mix", {"Fac": 0.5, "A": _node(other, "other"), "B": glass})
+        for socket in mix.inputs:
+            for link in socket.links:
+                link.from_node = link.from_socket.node
+        return mix
+
+    def test_glass_becomes_a_transmissive_principled(self) -> None:
+        """Glass mixed with Transparent keeps its colour, roughness and IOR."""
+        material = self._material(self._glass_mix("BSDF_TRANSPARENT"))
+        sockets = {name: SimpleNamespace(default_value=None) for name in _PRINCIPLED_INPUTS}
+        material.node_tree.nodes.new.return_value = SimpleNamespace(
+            inputs=sockets, outputs={"BSDF": SimpleNamespace(node=None)}
+        )
+        self.assertEqual(self.recipe._convert_glass_shaders(), 1)  # noqa: SLF001
+        self.assertEqual({name: socket.default_value for name, socket in sockets.items()}, _PRINCIPLED_INPUTS)
+
+    def test_glass_mixed_with_a_principled_is_left_alone(self) -> None:
+        """The Principled BSDF is what gets exported there."""
+        self._material(self._glass_mix("BSDF_PRINCIPLED"))
+        self.assertEqual(self.recipe._convert_glass_shaders(), 0)  # noqa: SLF001
+
+    def test_only_bump_displacement_is_dropped(self) -> None:
+        """Materials that really displace keep their height."""
+        for method, dropped in (("BUMP", 1), ("BOTH", 0), ("DISPLACEMENT", 0)):
+            with self.subTest(method=method):
+                material = self._material(_node("BSDF_PRINCIPLED", "shader"), displacement_method=method)
+                self.assertEqual(self.recipe._drop_bump_only_displacement(), dropped)  # noqa: SLF001
+                output = next(iter(material.node_tree.nodes))
+                self.assertEqual(output.inputs["Displacement"].is_linked, not dropped)
 
 
 class ExportStampTest(unittest.TestCase):
