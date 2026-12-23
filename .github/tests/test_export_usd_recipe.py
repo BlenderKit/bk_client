@@ -271,6 +271,38 @@ class SurfaceConversionTest(unittest.TestCase):
                 self.assertEqual(output.inputs["Displacement"].is_linked, not dropped)
 
 
+class PrincipledInputsTest(unittest.TestCase):
+    """Blender 4 Principled BSDF inputs in the MaterialX exporter."""
+
+    def setUp(self) -> None:
+        """Load the exporter without Blender and MaterialX."""
+        path = RECIPE.parent / "bk_mtlx" / "blender_materialx_exporter.py"
+        spec = importlib.util.spec_from_file_location("bk_test_mtlx_exporter", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(path)
+        self.exporter = importlib.util.module_from_spec(spec)
+        stubs = {"bpy": mock.MagicMock(), "materialx_library_core": mock.MagicMock()}
+        with mock.patch.dict(sys.modules, stubs), mock.patch("logging.Logger.exception"):
+            spec.loader.exec_module(self.exporter)
+
+    def test_renamed_weights_are_mapped(self) -> None:
+        """Blender 4 renamed the weights; both names reach the same MaterialX input."""
+        schema = {row["blender"]: row["mtlx"] for row in self.exporter.NODE_SCHEMAS["PRINCIPLED_BSDF"]}
+        for name in ("Coat", "Sheen", "Subsurface", "Transmission"):
+            self.assertEqual(schema[f"{name} Weight"], schema[name])
+        self.assertEqual(schema["Coat Tint"], "coat_color")
+
+    def test_specular_level(self) -> None:
+        """0.5 is neutral, less weakens the reflection and more raises the IOR."""
+        convert = self.exporter._specular_from_ior_level  # noqa: SLF001
+        self.assertEqual(convert(0.5, 1.5), (1.0, 1.5))
+        self.assertEqual(convert(0.0, 1.5), (0.0, 1.5))
+        self.assertEqual(convert(0.25, 1.4), (0.5, 1.4))
+        specular, ior = convert(1.0, 1.5)
+        self.assertEqual(specular, 1.0)
+        self.assertAlmostEqual(((ior - 1) / (ior + 1)) ** 2, 0.08)
+
+
 class UnrealGlassTest(unittest.TestCase):
     """Opacity of transmissive surfaces exported for Unreal."""
 

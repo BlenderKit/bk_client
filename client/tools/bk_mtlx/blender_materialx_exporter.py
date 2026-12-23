@@ -137,6 +137,20 @@ def _input_default(node, socket_name: str, default):
         return float(value)
 
 
+def _specular_from_ior_level(level: float, ior: float) -> tuple[float, float]:
+    """``(specular, specular_IOR)`` for Blender's Specular IOR Level, where 0.5 is neutral.
+
+    Blender scales the reflection at normal incidence by twice the level. Up to 0.5
+    that is the ``specular`` weight; above it the weight would exceed 1, so the IOR
+    is raised to the one that reflects as much.
+    """
+    if level <= 0.5:
+        return max(level, 0.0) * 2.0, ior
+    reflection = min(((ior - 1.0) / (ior + 1.0)) ** 2 * 2.0 * level, 0.99)
+    root = math.sqrt(reflection)
+    return 1.0, (1.0 + root) / (1.0 - root)
+
+
 def _linked_source(builder, input_nodes_by_index, socket_index):
     """Return ``(mtlx_node, output, type)`` feeding a Blender input socket, or None when unlinked."""
     if socket_index is None or socket_index not in (input_nodes_by_index or {}):
@@ -318,6 +332,7 @@ NODE_SCHEMAS = {
         {"blender": "Emission Strength", "mtlx": "emission", "type": "float", "category": "surfaceshader"},
         # Subsurface properties
         {"blender": "Subsurface", "mtlx": "subsurface", "type": "float", "category": "surfaceshader"},
+        {"blender": "Subsurface Weight", "mtlx": "subsurface", "type": "float", "category": "surfaceshader"},
         {"blender": "Subsurface Color", "mtlx": "subsurface_color", "type": "color3", "category": "surfaceshader"},
         {"blender": "Subsurface Radius", "mtlx": "subsurface_radius", "type": "color3", "category": "surfaceshader"},
         {"blender": "Subsurface Scale", "mtlx": "subsurface_scale", "type": "float", "category": "surfaceshader"},
@@ -329,13 +344,16 @@ NODE_SCHEMAS = {
         },
         # Sheen properties
         {"blender": "Sheen", "mtlx": "sheen", "type": "float", "category": "surfaceshader"},
+        {"blender": "Sheen Weight", "mtlx": "sheen", "type": "float", "category": "surfaceshader"},
         {"blender": "Sheen Color", "mtlx": "sheen_color", "type": "color3", "category": "surfaceshader"},
         # Blender's "Sheen Tint" (color in 4.x+) maps to standard_surface sheen_color; there is no sheen_tint input.
         {"blender": "Sheen Tint", "mtlx": "sheen_color", "type": "color3", "category": "surfaceshader"},
         {"blender": "Sheen Roughness", "mtlx": "sheen_roughness", "type": "float", "category": "surfaceshader"},
         # Coat properties
         {"blender": "Coat", "mtlx": "coat", "type": "float", "category": "surfaceshader"},
+        {"blender": "Coat Weight", "mtlx": "coat", "type": "float", "category": "surfaceshader"},
         {"blender": "Coat Color", "mtlx": "coat_color", "type": "color3", "category": "surfaceshader"},
+        {"blender": "Coat Tint", "mtlx": "coat_color", "type": "color3", "category": "surfaceshader"},
         {"blender": "Coat Roughness", "mtlx": "coat_roughness", "type": "float", "category": "surfaceshader"},
         {"blender": "Coat IOR", "mtlx": "coat_IOR", "type": "float", "category": "surfaceshader"},
         {"blender": "Coat Normal", "mtlx": "coat_normal", "type": "vector3", "category": "surfaceshader"},
@@ -1897,7 +1915,7 @@ class NodeMapper:
                 )
 
                 # Special case: skip unconnected normal/tangent inputs for standard_surface
-                if mtlx_param in ("normal", "tangent") and not is_connected:
+                if mtlx_param in ("normal", "tangent", "coat_normal") and not is_connected:
                     continue
 
                 if is_connected:
@@ -1973,8 +1991,48 @@ class NodeMapper:
         if transmission is not None and base_color is not None and transmission.getValueString() not in ("0", "0.0"):
             tint = surface.getInput("transmission_color") or surface.addInput("transmission_color", "color3")
             tint.copyContentFrom(base_color)
+        # The same goes for light scattered below the surface.
+        subsurface = surface.getInput("subsurface")
+        if subsurface is not None and base_color is not None and subsurface.getValueString() not in ("0", "0.0"):
+            scatter = surface.getInput("subsurface_color") or surface.addInput("subsurface_color", "color3")
+            scatter.copyContentFrom(base_color)
+        NodeMapper._map_specular_ior_level(node, builder, surface, input_nodes_by_index, exported_nodes)
 
         return node_name
+
+    @staticmethod
+    def _map_specular_ior_level(node, builder, surface, input_nodes_by_index, exported_nodes) -> None:
+        """Set ``specular`` (and ``specular_IOR``) from Blender 4's Specular IOR Level."""
+        socket_name = "Specular IOR Level"
+        try:
+            is_connected, level, _type_str = get_input_value_or_connection(node, socket_name, exported_nodes)
+        except (KeyError, AttributeError):
+            return  # Blender 3 has "Specular" instead
+        if is_connected:
+            source = _linked_source(builder, input_nodes_by_index, _socket_index(node, socket_name))
+            if source is not None and source[2] and source[2] != "float":
+                source = _convert_source(builder, source, "float", f"specular_level_{node.name}")
+            if source is None:
+                return
+            doubled = builder.add_defined_node("ND_multiply_float", f"specular_double_{node.name}", in2=2.0)
+            builder.connect_source(source, doubled, "in1")
+            clamped = builder.add_defined_node("ND_clamp_float", f"specular_{node.name}", low=0.0, high=1.0)
+            builder.add_connection(doubled, "out", clamped, "in")
+            builder.add_output("specular", "float", clamped)
+            builder.add_surface_shader_input(
+                surface.getName(), "specular", "float", nodegraph_name=builder.material_name
+            )
+            return
+        if level is None:
+            return
+        ior_input, transmission = surface.getInput("specular_IOR"), surface.getInput("transmission")
+        fixed_ior = ior_input is not None and ior_input.getValueString()
+        specular, ior = _specular_from_ior_level(float(level), float(fixed_ior or 1.5))
+        (surface.getInput("specular") or surface.addInput("specular", "float")).setValueString(f"{specular:.4g}")
+        # The IOR also bends light through glass, so only solid surfaces get the raised one.
+        solid = transmission is None or transmission.getValueString() in ("0", "0.0")
+        if level > 0.5 and fixed_ior and solid:
+            ior_input.setValueString(f"{ior:.4g}")
 
     @staticmethod
     def map_image_texture_enhanced(

@@ -63,7 +63,8 @@ new export (the Client reuses any existing output file).
 - 6: objects sharing a multi-material mesh all keep their parts, bump-only
   displacement no longer moves the surface, Hue/Saturation/Value and Blackbody
   keep their colours, sRGB textures are tagged and glass is exported as glass.
-- 7: glass exported for Unreal is see-through instead of solid black.
+- 7: glass exported for Unreal is see-through instead of solid black, and
+  specular level, coat, subsurface and sheen are exported.
 """
 
 
