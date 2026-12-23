@@ -7,6 +7,7 @@ import json
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest import mock
@@ -268,6 +269,59 @@ class SurfaceConversionTest(unittest.TestCase):
                 self.assertEqual(self.recipe._drop_bump_only_displacement(), dropped)  # noqa: SLF001
                 output = next(iter(material.node_tree.nodes))
                 self.assertEqual(output.inputs["Displacement"].is_linked, not dropped)
+
+
+class UnrealGlassTest(unittest.TestCase):
+    """Opacity of transmissive surfaces exported for Unreal."""
+
+    def setUp(self) -> None:
+        """Load the recipe with logging silenced and prepare a scratch folder."""
+        self.recipe = _load_recipe()
+        self.recipe.log = lambda _msg: None
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "glass.mtlx"
+
+    def _opacity(self, *inputs: str) -> tuple[int, str | None]:
+        ports = "".join(f"<input {attrs} />" for attrs in inputs)
+        self.path.write_text(
+            f'<materialx version="1.39"><standard_surface name="s" type="surfaceshader">{ports}'
+            "</standard_surface></materialx>",
+            encoding="utf-8",
+        )
+        changed = self.recipe._open_mtlx_glass_for_unreal(str(self.path))  # noqa: SLF001
+        port = ET.parse(self.path).getroot().find(".//input[@name='opacity']")  # noqa: S314
+        return changed, None if port is None else port.get("value")
+
+    def test_glass_becomes_see_through(self) -> None:
+        """Clear glass opens up by its transmission, also when the file has no opacity."""
+        clear = 'name="transmission" type="float" value="1"'
+        solid = 'name="opacity" type="color3" value="1,1,1"'
+        self.assertEqual(self._opacity(clear, solid), (1, "0,0,0"))
+        self.assertEqual(self._opacity(clear), (1, "0,0,0"))
+        partial = 'name="transmission" type="float" value="0.75"'
+        self.assertEqual(self._opacity(partial, solid), (1, "0.25,0.25,0.25"))
+        cutout = 'name="opacity" type="color3" value="0.5,0.5,0.5"'
+        self.assertEqual(self._opacity(partial, cutout), (1, "0.125,0.125,0.125"))
+
+    def test_tinted_glass_keeps_its_colour(self) -> None:
+        """The more light a tint blocks, the more of the glass stays visible."""
+        clear = 'name="transmission" type="float" value="1"'
+        red = 'name="transmission_color" type="color3" value="0.8,0.02,0.1"'
+        self.assertEqual(self._opacity(clear, red), (1, "0.98,0.98,0.98"))
+        white = 'name="transmission_color" type="color3" value="1,1,1"'
+        self.assertEqual(self._opacity(clear, white), (1, "0,0,0"))
+        textured = 'name="transmission_color" type="color3" nodename="n"'
+        self.assertEqual(self._opacity(clear, textured), (0, None))
+
+    def test_other_surfaces_are_left_alone(self) -> None:
+        """Solid materials and textured inputs keep their opacity."""
+        solid = 'name="opacity" type="color3" value="1,1,1"'
+        self.assertEqual(self._opacity('name="transmission" type="float" value="0"', solid), (0, "1,1,1"))
+        self.assertEqual(self._opacity(solid), (0, "1,1,1"))
+        self.assertEqual(self._opacity('name="transmission" type="float" nodename="n"', solid), (0, "1,1,1"))
+        textured = 'name="opacity" type="color3" nodename="n"'
+        self.assertEqual(self._opacity('name="transmission" type="float" value="1"', textured), (0, None))
 
 
 class ExportStampTest(unittest.TestCase):

@@ -45,7 +45,7 @@ from typing import Any
 
 import bpy  # type: ignore[import-not-found]
 
-EXPORT_FORMAT_VERSION = 6
+EXPORT_FORMAT_VERSION = 7
 """Version of the exported USD layout, written next to it in ``<stem>.export.json``.
 
 Bump it when an export change means cached exports must be redone; callers
@@ -63,6 +63,7 @@ new export (the Client reuses any existing output file).
 - 6: objects sharing a multi-material mesh all keep their parts, bump-only
   displacement no longer moves the surface, Hue/Saturation/Value and Blackbody
   keep their colours, sRGB textures are tagged and glass is exported as glass.
+- 7: glass exported for Unreal is see-through instead of solid black.
 """
 
 
@@ -1847,6 +1848,46 @@ def _fix_mtlx_scalar_connections(mtlx_path: str) -> int:
     return fixed
 
 
+def _open_mtlx_glass_for_unreal(mtlx_path: str) -> int:
+    """Lower the opacity of transmissive surfaces, which Unreal otherwise draws as solid.
+
+    MaterialX keeps glass at ``opacity`` 1 and lets ``transmission`` do the work.
+    In Unreal's translucent material 1 hides everything behind the surface and 0
+    hides the glass itself, tint included. Opacity therefore becomes the share of
+    light the glass blocks: clear glass opens up, a red lens stays red. Textured
+    inputs are left alone.
+
+    Args:
+        mtlx_path: The ``.mtlx`` file, rewritten in place when a surface changes.
+
+    Returns:
+        Number of surfaces changed.
+    """
+    tree = ET.parse(mtlx_path)  # noqa: S314  # nosec B314
+    changed = 0
+    for surface in tree.getroot().iter("standard_surface"):
+        inputs = {port.get("name"): port for port in surface.findall("input")}
+        transmission = inputs.get("transmission")
+        if transmission is None or not transmission.get("value"):
+            continue
+        weight = min(max(float(transmission.get("value", "0")), 0.0), 1.0)
+        opacity, tint = inputs.get("opacity"), inputs.get("transmission_color")
+        if weight == 0.0 or any(port is not None and not port.get("value") for port in (opacity, tint)):
+            continue
+        passed = 1.0 if tint is None else min(float(channel) for channel in tint.get("value", "").split(","))
+        blocked = 1.0 - weight * min(max(passed, 0.0), 1.0)
+        if opacity is None:
+            opacity = ET.SubElement(surface, "input", {"name": "opacity", "type": "color3", "value": "1,1,1"})
+        channels = [float(channel) * blocked for channel in opacity.get("value", "").split(",")]
+        opacity.set("value", ",".join(f"{channel:.4g}" for channel in channels))
+        changed += 1
+    if changed:
+        ET.indent(tree, space="  ")
+        tree.write(mtlx_path, encoding="unicode", xml_declaration=True)
+        log(f"mtlx-fix: opened {changed} glass surface(s) for Unreal")
+    return changed
+
+
 _MTLX_STDLIB: dict[str, Any] = {}
 
 
@@ -2117,6 +2158,7 @@ def export_materialx_sidecar(out_usd: str, *, normal_map_target: str = "preserve
                     _convert_mtlx_normal_maps_to_directx(out_path)
                 elif normal_map_target == "unreal":
                     _prepare_mtlx_normals_for_unreal(out_path, material_name=mat.name)
+                    _open_mtlx_glass_for_unreal(out_path)
                 _repair_mtlx_types(out_path)
                 invalid = _validate_mtlx(out_path)
                 if invalid:
