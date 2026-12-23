@@ -159,6 +159,20 @@ func syncDirsBidirectional(sourceDir, targetDir string) error {
 	return syncDirs(targetDir, sourceDir)
 }
 
+// checkZipEntries refuses entries that would unpack outside the target folder or as a link.
+func checkZipEntries(files []*zip.File) error {
+	for _, f := range files {
+		// Backslash counts as a separator on every OS: archives made on Windows use it.
+		if !filepath.IsLocal(filepath.FromSlash(strings.ReplaceAll(f.Name, `\`, "/"))) {
+			return fmt.Errorf("archive entry %q points outside the asset folder", f.Name)
+		}
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("archive entry %q is a symbolic link", f.Name)
+		}
+	}
+	return nil
+}
+
 // extractZip extracts zipPath into targetDir.
 func extractZip(zipPath, targetDir string) error {
 	r, err := zip.OpenReader(zipPath)
@@ -166,6 +180,9 @@ func extractZip(zipPath, targetDir string) error {
 		return err
 	}
 	defer r.Close()
+	if err := checkZipEntries(r.File); err != nil {
+		return err
+	}
 	for _, f := range r.File {
 		path := filepath.Join(targetDir, f.Name)
 		if f.FileInfo().IsDir() {
