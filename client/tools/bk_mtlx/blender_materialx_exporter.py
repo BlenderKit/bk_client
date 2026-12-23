@@ -281,6 +281,7 @@ NODE_SCHEMAS = {
         {"blender": "IOR", "mtlx": "specular_IOR", "type": "float", "category": "surfaceshader"},
         # Transmission properties
         {"blender": "Transmission", "mtlx": "transmission", "type": "float", "category": "surfaceshader"},
+        {"blender": "Transmission Weight", "mtlx": "transmission", "type": "float", "category": "surfaceshader"},
         {"blender": "Transmission Color", "mtlx": "transmission_color", "type": "color3", "category": "surfaceshader"},
         {"blender": "Transmission Depth", "mtlx": "transmission_depth", "type": "float", "category": "surfaceshader"},
         {
@@ -1807,8 +1808,9 @@ class NodeMapper:
             "LUMINANCE": NodeMapper.map_luminance,
             "BRIGHT_CONTRAST": NodeMapper.map_contrast,
             "BRIGHTCONTRAST": NodeMapper.map_contrast,  # Blender node.type for Bright/Contrast
-            "HUE_SAT": NodeMapper.map_saturate,
+            "HUE_SAT": NodeMapper.map_hue_saturation,
             "GAMMA": NodeMapper.map_gamma,
+            "BLACKBODY": NodeMapper.map_blackbody,
             "SEPARATE_RGB": NodeMapper.map_split_color,
             "COMBINE_RGB": NodeMapper.map_merge_color,
             "SEPRGB": NodeMapper.map_split_color,  # Blender node.type for legacy Separate RGB
@@ -1965,6 +1967,13 @@ class NodeMapper:
             except (KeyError, AttributeError):
                 continue  # Input not present, skip
 
+        # Blender tints transmitted light with Base Color, standard_surface with its own input.
+        surface = builder.nodes[node_name]
+        transmission, base_color = surface.getInput("transmission"), surface.getInput("base_color")
+        if transmission is not None and base_color is not None and transmission.getValueString() not in ("0", "0.0"):
+            tint = surface.getInput("transmission_color") or surface.addInput("transmission_color", "color3")
+            tint.copyContentFrom(base_color)
+
         return node_name
 
     @staticmethod
@@ -2011,6 +2020,9 @@ class NodeMapper:
                     node_type="image",
                     category="color3",
                 )
+                if getattr(node.image.colorspace_settings, "name", "") == "sRGB":
+                    # The document is linear; untagged colour textures would look washed out.
+                    builder.nodes[node_name].getInput("file").setColorSpace("srgb_texture")
 
         return node_name
 
@@ -3131,17 +3143,78 @@ class NodeMapper:
         return builder.add_node("contrast", f"contrast_{node.name}", "color3")
 
     @staticmethod
-    def map_saturate(
+    def map_hue_saturation(
         node,
         builder,
         input_nodes,  # noqa: ARG004
-        input_nodes_by_index=None,  # noqa: ARG004
+        input_nodes_by_index=None,
         blender_node=None,  # noqa: ARG004
         constant_manager=None,  # noqa: ARG004
         exported_nodes=None,  # noqa: ARG004
     ):
-        """Map Hue Saturation Value node to MaterialX saturate node."""
-        return builder.add_node("saturate", f"saturate_{node.name}", "color3")
+        """Map Hue/Saturation/Value to MaterialX hsvadjust, mixed with the input colour by Factor.
+
+        Blender's neutral Hue is 0.5; hsvadjust takes an offset, so 0 is neutral there.
+        """
+
+        def feed(target, port, socket_name, port_type, default):
+            source = _linked_source(builder, input_nodes_by_index, _socket_index(node, socket_name))
+            if source is not None and source[2] and source[2] != port_type:
+                converted = _convert_source(builder, source, port_type, f"convert_{socket_name}_{target}")
+                source = converted if converted is None else (*converted, port_type)
+            if source is not None:
+                builder.connect_source(source, target, port)
+                return
+            value = _input_default(node, socket_name, default)
+            builder.nodes[target].addInput(port, port_type).setValueString(_mix_value_text(value, port_type))
+
+        adjusted = builder.add_defined_node("ND_hsvadjust_color3", f"hsvadjust_{node.name}")
+        feed(adjusted, "in", "Color", "color3", [0.8, 0.8, 0.8])
+
+        by_index = input_nodes_by_index or {}
+        if any(_socket_index(node, name) in by_index for name in ("Hue", "Saturation", "Value")):
+            hue = builder.add_defined_node("ND_subtract_float", f"hue_offset_{node.name}", in2=0.5)
+            feed(hue, "in1", "Hue", "float", 0.5)
+            amount = builder.add_defined_node("ND_combine3_vector3", f"hsv_amount_{node.name}")
+            builder.add_connection(hue, "out", amount, "in1")
+            feed(amount, "in2", "Saturation", "float", 1.0)
+            feed(amount, "in3", "Value", "float", 1.0)
+            builder.add_connection(amount, "out", adjusted, "amount")
+        else:
+            amount = (
+                _input_default(node, "Hue", 0.5) - 0.5,
+                _input_default(node, "Saturation", 1.0),
+                _input_default(node, "Value", 1.0),
+            )
+            builder.nodes[adjusted].addInput("amount", "vector3").setValueString(_mix_value_text(amount, "vector3"))
+
+        factor = "Fac" if _socket_index(node, "Fac") is not None else "Factor"
+        if _socket_index(node, factor) not in by_index and _input_default(node, factor, 1.0) >= 1.0:
+            return adjusted
+        mixed = builder.add_defined_node("ND_mix_color3", f"hsv_mix_{node.name}")
+        builder.add_connection(adjusted, "out", mixed, "fg")
+        feed(mixed, "bg", "Color", "color3", [0.8, 0.8, 0.8])
+        feed(mixed, "mix", factor, "float", 1.0)
+        return mixed
+
+    @staticmethod
+    def map_blackbody(
+        node,
+        builder,
+        input_nodes,  # noqa: ARG004
+        input_nodes_by_index=None,
+        blender_node=None,  # noqa: ARG004
+        constant_manager=None,  # noqa: ARG004
+        exported_nodes=None,  # noqa: ARG004
+    ):
+        """Map Blackbody (a temperature in Kelvin) to the MaterialX node of the same name."""
+        node_name = builder.add_defined_node(
+            "ND_blackbody", f"blackbody_{node.name}", temperature=_input_default(node, "Temperature", 6500.0)
+        )
+        builder.connect_source(
+            _linked_source(builder, input_nodes_by_index, _socket_index(node, "Temperature")), node_name, "temperature"
+        )
+        return node_name
 
     @staticmethod
     def map_gamma(
@@ -3645,6 +3718,11 @@ class MaterialXExporter:
         """
         output_node = self._find_material_output_node()
         if not output_node:
+            return
+
+        if getattr(self.material, "displacement_method", "DISPLACEMENT") == "BUMP":
+            # Blender only shades these as a bump; MaterialX displacement would move the surface.
+            self.logger.info("Material '%s' uses bump-only displacement; skipping it.", self.material.name)
             return
 
         disp_socket = output_node.inputs.get("Displacement")
