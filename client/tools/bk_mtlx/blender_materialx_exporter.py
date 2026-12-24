@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -135,6 +136,32 @@ def _input_default(node, socket_name: str, default):
         return [float(v) for v in value]
     except TypeError:
         return float(value)
+
+
+def _specular_from_ior_level(level: float, ior: float) -> tuple[float, float]:
+    """``(specular, specular_IOR)`` for Blender's Specular IOR Level, where 0.5 is neutral.
+
+    Blender scales the reflection at normal incidence by twice the level. Up to 0.5
+    that is the ``specular`` weight; above it the weight would exceed 1, so the IOR
+    is raised to the one that reflects as much.
+    """
+    if level <= 0.5:
+        return max(level, 0.0) * 2.0, ior
+    reflection = min(((ior - 1.0) / (ior + 1.0)) ** 2 * 2.0 * level, 0.99)
+    root = math.sqrt(reflection)
+    return 1.0, (1.0 + root) / (1.0 - root)
+
+
+def _ramp_stops(elements: list) -> tuple[int, list]:
+    """``(num_intervals, stops)`` of a MaterialX ramp for Blender's ``(position, color)`` elements.
+
+    MaterialX reads as many stops as ``num_intervals`` says, at least two. All ten are
+    written, because Unreal shows the first unused one, white by default, past the last.
+    """
+    stops = list(elements[:10])
+    count = max(2, len(stops))
+    stops += [(1.0, stops[-1][1])] * (10 - len(stops))
+    return count, stops
 
 
 def _linked_source(builder, input_nodes_by_index, socket_index):
@@ -318,6 +345,7 @@ NODE_SCHEMAS = {
         {"blender": "Emission Strength", "mtlx": "emission", "type": "float", "category": "surfaceshader"},
         # Subsurface properties
         {"blender": "Subsurface", "mtlx": "subsurface", "type": "float", "category": "surfaceshader"},
+        {"blender": "Subsurface Weight", "mtlx": "subsurface", "type": "float", "category": "surfaceshader"},
         {"blender": "Subsurface Color", "mtlx": "subsurface_color", "type": "color3", "category": "surfaceshader"},
         {"blender": "Subsurface Radius", "mtlx": "subsurface_radius", "type": "color3", "category": "surfaceshader"},
         {"blender": "Subsurface Scale", "mtlx": "subsurface_scale", "type": "float", "category": "surfaceshader"},
@@ -329,13 +357,16 @@ NODE_SCHEMAS = {
         },
         # Sheen properties
         {"blender": "Sheen", "mtlx": "sheen", "type": "float", "category": "surfaceshader"},
+        {"blender": "Sheen Weight", "mtlx": "sheen", "type": "float", "category": "surfaceshader"},
         {"blender": "Sheen Color", "mtlx": "sheen_color", "type": "color3", "category": "surfaceshader"},
         # Blender's "Sheen Tint" (color in 4.x+) maps to standard_surface sheen_color; there is no sheen_tint input.
         {"blender": "Sheen Tint", "mtlx": "sheen_color", "type": "color3", "category": "surfaceshader"},
         {"blender": "Sheen Roughness", "mtlx": "sheen_roughness", "type": "float", "category": "surfaceshader"},
         # Coat properties
         {"blender": "Coat", "mtlx": "coat", "type": "float", "category": "surfaceshader"},
+        {"blender": "Coat Weight", "mtlx": "coat", "type": "float", "category": "surfaceshader"},
         {"blender": "Coat Color", "mtlx": "coat_color", "type": "color3", "category": "surfaceshader"},
+        {"blender": "Coat Tint", "mtlx": "coat_color", "type": "color3", "category": "surfaceshader"},
         {"blender": "Coat Roughness", "mtlx": "coat_roughness", "type": "float", "category": "surfaceshader"},
         {"blender": "Coat IOR", "mtlx": "coat_IOR", "type": "float", "category": "surfaceshader"},
         {"blender": "Coat Normal", "mtlx": "coat_normal", "type": "vector3", "category": "surfaceshader"},
@@ -1296,6 +1327,58 @@ def _map_uvmap(expr):
     return expr.add("ND_convert_vector2_vector3", "uv3", {"in": uv})
 
 
+_ATTRIBUTE_TYPES = {
+    "FLOAT": "float",
+    "FLOAT_VECTOR": "vector3",
+    "FLOAT_COLOR": "color4",
+    "BYTE_COLOR": "color4",
+    "FLOAT2": "texcoord",
+}
+
+
+def _mesh_attribute_type(node) -> str | None:
+    """MaterialX type of the mesh attribute an Attribute node reads, None when no mesh stores it."""
+    if node.attribute_type != "GEOMETRY" or not node.attribute_name:
+        return None
+    for mesh in bpy.data.meshes:
+        attribute = mesh.attributes.get(node.attribute_name)
+        if attribute is not None:
+            return _ATTRIBUTE_TYPES.get(attribute.data_type)
+    return None
+
+
+def _map_attribute(expr):
+    """Attribute -> the USD primvar of the same name; outputs of another type are registered as aliases."""
+    node, kind = expr.node, _mesh_attribute_type(expr.node)
+    if kind == "texcoord":  # the USD export renames UV maps
+        uv = expr.add("ND_texcoord_vector2", "texcoord", {})
+        result, kind = expr.add("ND_convert_vector2_vector3", "uv3", {"in": uv}), "vector3"
+    else:
+        primvar = re.sub(r"\W", "_", node.attribute_name, flags=re.ASCII)  # as Blender's USD export names it
+        result = expr.add(f"ND_geompropvalue_{kind}", "attribute", {"geomprop": primvar})
+    linked = {socket.name for socket in node.outputs if socket.is_linked}
+    aliases = {}
+    if "Alpha" in linked:
+        if kind == "color4":
+            aliases["Alpha"] = (expr.add("ND_separate4_color4", "rgba", {"in": result})[0], "outa")
+        else:
+            aliases["Alpha"] = expr.add("ND_constant_float", "alpha", {"value": 1.0})
+    if kind == "color4":
+        result, kind = expr.add("ND_convert_color4_color3", "rgb", {"in": result}), "color3"
+    if kind != "float":
+        vector = result if kind == "vector3" else expr.add("ND_convert_color3_vector3", "xyz", {"in": result})
+        aliases["Vector"] = vector
+        if kind == "vector3" and "Color" in linked:
+            aliases["Color"] = expr.add("ND_convert_vector3_color3", "rgb", {"in": result})
+        for name in linked & {"Fac", "Factor"}:
+            aliases[name] = expr.add("ND_dotproduct_vector3", "average", {"in1": vector, "in2": [1 / 3] * 3})
+    if not hasattr(expr.builder, "output_aliases"):
+        expr.builder.output_aliases = {}
+    for name, ref in aliases.items():
+        expr.builder.output_aliases[(result[0], name)] = ref
+    return result
+
+
 def _map_vector_rotate(expr):
     """Vector Rotate: (v - center) rotated about an axis, + center; Blender angles are radians."""
     node = expr.node
@@ -1388,6 +1471,23 @@ def _map_pingpong(expr):
     folded = expr.minus(expr.mul(phase, two_scale), scale)
     return expr.add("ND_absval_float", "abs", {"in": folded}) if _is_ref(folded) else abs(folded)
 
+
+def _map_math_expr(expr):
+    """Math operations whose operands are not simply ``in1`` and ``in2``."""
+    operation = expr.node.operation
+    if operation == "PINGPONG":
+        return _map_pingpong(expr)
+    a, b = _ident(expr, "Value", "float"), _ident(expr, "Value_001", "float")
+    if operation == "MULTIPLY_ADD":
+        return expr.plus(expr.mul(a, b), _ident(expr, "Value_002", "float"))
+    if operation == "ARCTAN2":
+        return expr.add("ND_atan2_float", "atan2", {"iny": a, "inx": b})
+    if operation == "LESS_THAN":
+        a, b = b, a
+    return expr.add("ND_ifgreater_float", "greater", {"value1": a, "value2": b, "in1": 1.0, "in2": 0.0})
+
+
+_MATH_EXPR = {"PINGPONG", "MULTIPLY_ADD", "ARCTAN2", "GREATER_THAN", "LESS_THAN"}
 
 _VECTOR_MATH_EXPR = {"SNAP", "LENGTH", "DOT_PRODUCT", "DISTANCE"}
 
@@ -1828,6 +1928,7 @@ class NodeMapper:
             "LAYER_WEIGHT": _expr_mapper(_map_layer_weight),
             "RGBTOBW": _expr_mapper(_map_rgb_to_bw),
             "UVMAP": _expr_mapper(_map_uvmap),
+            "ATTRIBUTE": _expr_mapper(_map_attribute),
             "VECTOR_ROTATE": _expr_mapper(_map_vector_rotate),
             "VECT_TRANSFORM": _expr_mapper(_map_vector_transform),
         }
@@ -1897,7 +1998,7 @@ class NodeMapper:
                 )
 
                 # Special case: skip unconnected normal/tangent inputs for standard_surface
-                if mtlx_param in ("normal", "tangent") and not is_connected:
+                if mtlx_param in ("normal", "tangent", "coat_normal") and not is_connected:
                     continue
 
                 if is_connected:
@@ -1973,8 +2074,48 @@ class NodeMapper:
         if transmission is not None and base_color is not None and transmission.getValueString() not in ("0", "0.0"):
             tint = surface.getInput("transmission_color") or surface.addInput("transmission_color", "color3")
             tint.copyContentFrom(base_color)
+        # The same goes for light scattered below the surface.
+        subsurface = surface.getInput("subsurface")
+        if subsurface is not None and base_color is not None and subsurface.getValueString() not in ("0", "0.0"):
+            scatter = surface.getInput("subsurface_color") or surface.addInput("subsurface_color", "color3")
+            scatter.copyContentFrom(base_color)
+        NodeMapper._map_specular_ior_level(node, builder, surface, input_nodes_by_index, exported_nodes)
 
         return node_name
+
+    @staticmethod
+    def _map_specular_ior_level(node, builder, surface, input_nodes_by_index, exported_nodes) -> None:
+        """Set ``specular`` (and ``specular_IOR``) from Blender 4's Specular IOR Level."""
+        socket_name = "Specular IOR Level"
+        try:
+            is_connected, level, _type_str = get_input_value_or_connection(node, socket_name, exported_nodes)
+        except (KeyError, AttributeError):
+            return  # Blender 3 has "Specular" instead
+        if is_connected:
+            source = _linked_source(builder, input_nodes_by_index, _socket_index(node, socket_name))
+            if source is not None and source[2] and source[2] != "float":
+                source = _convert_source(builder, source, "float", f"specular_level_{node.name}")
+            if source is None:
+                return
+            doubled = builder.add_defined_node("ND_multiply_float", f"specular_double_{node.name}", in2=2.0)
+            builder.connect_source(source, doubled, "in1")
+            clamped = builder.add_defined_node("ND_clamp_float", f"specular_{node.name}", low=0.0, high=1.0)
+            builder.add_connection(doubled, "out", clamped, "in")
+            builder.add_output("specular", "float", clamped)
+            builder.add_surface_shader_input(
+                surface.getName(), "specular", "float", nodegraph_name=builder.material_name
+            )
+            return
+        if level is None:
+            return
+        ior_input, transmission = surface.getInput("specular_IOR"), surface.getInput("transmission")
+        fixed_ior = ior_input is not None and ior_input.getValueString()
+        specular, ior = _specular_from_ior_level(float(level), float(fixed_ior or 1.5))
+        (surface.getInput("specular") or surface.addInput("specular", "float")).setValueString(f"{specular:.4g}")
+        # The IOR also bends light through glass, so only solid surfaces get the raised one.
+        solid = transmission is None or transmission.getValueString() in ("0", "0.0")
+        if level > 0.5 and fixed_ior and solid:
+            ior_input.setValueString(f"{ior:.4g}")
 
     @staticmethod
     def map_image_texture_enhanced(
@@ -2335,8 +2476,9 @@ class NodeMapper:
         exported_nodes=None,  # noqa: ARG004
     ) -> str:
         """Enhanced math mapping with type-safe input creation."""
-        if node.operation == "PINGPONG":
-            return _expr_mapper(_map_pingpong)(node, builder, input_nodes, input_nodes_by_index)
+        if node.operation in _MATH_EXPR:
+            name = _expr_mapper(_map_math_expr)(node, builder, input_nodes, input_nodes_by_index)
+            return NodeMapper._clamp_math(node, builder, name)
         # Map operation to MaterialX node type
         operation = node.operation.lower()
         mtlx_operation_map = {
@@ -2399,7 +2541,17 @@ class NodeMapper:
             mtlx_operation,
             "float",
         )
-        return node_name
+        return NodeMapper._clamp_math(node, builder, node_name)
+
+    @staticmethod
+    def _clamp_math(node, builder, node_name: str) -> str:
+        """Append the clamp to 0-1 of a Math node that has its Clamp option on."""
+        # Unsupported operations have no node here; their input is passed through.
+        if not getattr(node, "use_clamp", False) or node_name not in builder.nodes:
+            return node_name
+        clamped = builder.add_defined_node("ND_clamp_float", f"clamp_{node.name}", low=0.0, high=1.0)
+        builder.add_connection(node_name, "out", clamped, "in")
+        return clamped
 
     @staticmethod
     def map_mix_enhanced(
@@ -3022,48 +3174,18 @@ class NodeMapper:
             interpolation_map = {"LINEAR": 0, "CONSTANT": 2, "EASING": 1, "CARDINAL": 1, "B_SPLINE": 1}
             interpolation = interpolation_map.get(ramp.interpolation, 1)
 
-            # Get the number of elements (control points)
-            num_elements = len(ramp.elements)
-            num_intervals = max(2, num_elements - 1)  # At least 2 intervals
+            num_intervals, stops = _ramp_stops([(e.position, [*e.color[:3], e.alpha]) for e in ramp.elements])
 
             # Set basic ramp properties
-            builder.library_builder.node_builder.create_mtlx_input(
-                builder.nodes[node_name],
-                "interpolation",
-                value=interpolation,
-                node_type="ramp",
-                category="color4",
-            )
-
-            builder.library_builder.node_builder.create_mtlx_input(
-                builder.nodes[node_name],
-                "num_intervals",
-                value=num_intervals,
-                node_type="ramp",
-                category="color4",
-            )
-
-            # Map control points (up to 10 supported by MaterialX)
-            for i in range(min(num_elements, 10)):
-                element = ramp.elements[i]
-
-                # Set interval position
-                interval_name = f"interval{i + 1}" if i > 0 else "interval1"
+            values = {"interpolation": interpolation, "num_intervals": num_intervals}
+            for i, (position, color) in enumerate(stops, start=1):
+                values[f"interval{i}"] = position
+                values[f"color{i}"] = color
+            for input_name, value in values.items():
                 builder.library_builder.node_builder.create_mtlx_input(
                     builder.nodes[node_name],
-                    interval_name,
-                    value=element.position,
-                    node_type="ramp",
-                    category="color4",
-                )
-
-                # Set color (convert to color4)
-                color_name = f"color{i + 1}" if i > 0 else "color1"
-                color_value = [element.color[0], element.color[1], element.color[2], element.alpha]
-                builder.library_builder.node_builder.create_mtlx_input(
-                    builder.nodes[node_name],
-                    color_name,
-                    value=color_value,
+                    input_name,
+                    value=value,
                     node_type="ramp",
                     category="color4",
                 )
@@ -3414,6 +3536,9 @@ class MaterialXExporter:
         self.relative_paths = True  # Always use relative paths for this workflow
         self.strict_mode = self.options.get("strict_mode", True)  # Default to strict mode
         self.logger.info("Strict mode setting: %s", self.strict_mode)
+
+        # Whether the target reads mesh attributes (USD primvars) in materials
+        self.mesh_attributes = self.options.get("mesh_attributes", True)
 
         # Phase 3 enhancements
         self.optimize_document = self.options.get("optimize_document", True)
@@ -4030,6 +4155,8 @@ class MaterialXExporter:
         self.logger.info("  *** ENTERING _export_node for %s ***", node.name)
         # Get the mapper for this node type
         mapper = NodeMapper.get_node_mapper(node.type)
+        if node.type == "ATTRIBUTE" and not (self.mesh_attributes and _mesh_attribute_type(node)):
+            mapper = None
         if not mapper:
             self.logger.warning("  Warning: No mapper found for node type '%s' (%s)", node.type, node.name)
             self.logger.warning("  Available mappers: %s", list(NodeMapper.get_node_mapper.__defaults__ or []))

@@ -7,6 +7,7 @@ import json
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest import mock
@@ -268,6 +269,116 @@ class SurfaceConversionTest(unittest.TestCase):
                 self.assertEqual(self.recipe._drop_bump_only_displacement(), dropped)  # noqa: SLF001
                 output = next(iter(material.node_tree.nodes))
                 self.assertEqual(output.inputs["Displacement"].is_linked, not dropped)
+
+
+class PrincipledInputsTest(unittest.TestCase):
+    """Blender 4 Principled BSDF inputs in the MaterialX exporter."""
+
+    def setUp(self) -> None:
+        """Load the exporter without Blender and MaterialX."""
+        path = RECIPE.parent / "bk_mtlx" / "blender_materialx_exporter.py"
+        spec = importlib.util.spec_from_file_location("bk_test_mtlx_exporter", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(path)
+        self.exporter = importlib.util.module_from_spec(spec)
+        stubs = {"bpy": mock.MagicMock(), "materialx_library_core": mock.MagicMock()}
+        with mock.patch.dict(sys.modules, stubs), mock.patch("logging.Logger.exception"):
+            spec.loader.exec_module(self.exporter)
+
+    def test_renamed_weights_are_mapped(self) -> None:
+        """Blender 4 renamed the weights; both names reach the same MaterialX input."""
+        schema = {row["blender"]: row["mtlx"] for row in self.exporter.NODE_SCHEMAS["PRINCIPLED_BSDF"]}
+        for name in ("Coat", "Sheen", "Subsurface", "Transmission"):
+            self.assertEqual(schema[f"{name} Weight"], schema[name])
+        self.assertEqual(schema["Coat Tint"], "coat_color")
+
+    def test_specular_level(self) -> None:
+        """0.5 is neutral, less weakens the reflection and more raises the IOR."""
+        convert = self.exporter._specular_from_ior_level  # noqa: SLF001
+        self.assertEqual(convert(0.5, 1.5), (1.0, 1.5))
+        self.assertEqual(convert(0.0, 1.5), (0.0, 1.5))
+        self.assertEqual(convert(0.25, 1.4), (0.5, 1.4))
+        specular, ior = convert(1.0, 1.5)
+        self.assertEqual(specular, 1.0)
+        self.assertAlmostEqual(((ior - 1) / (ior + 1)) ** 2, 0.08)
+
+    def test_ramp_keeps_every_stop(self) -> None:
+        """Each stop counts, and unused ones repeat the last colour."""
+        black, red, blue = [0, 0, 0, 1], [1, 0, 0, 1], [0, 0, 1, 1]
+        stops = [(0.0, black), (0.5, red), (0.75, blue)]
+        count, padded = self.exporter._ramp_stops(stops)  # noqa: SLF001
+        self.assertEqual(count, 3)
+        self.assertEqual(padded, stops + [(1.0, blue)] * 7)
+        self.assertEqual(self.exporter._ramp_stops(stops[:1])[0], 2)  # noqa: SLF001
+
+    def test_math_operands(self) -> None:
+        """Multiply Add uses all three values, and comparisons return 0 or 1."""
+        sockets = [SimpleNamespace(identifier=name) for name in ("Value", "Value_001", "Value_002")]
+        expr = mock.MagicMock()
+        expr.node.inputs = sockets
+        expr.socket = lambda index, _type: (2.0, 3.0, 4.0)[index]
+        expr.mul, expr.plus = (lambda a, b: a * b), (lambda a, b: a + b)
+        expr.add = lambda _nodedef, _label, inputs: inputs
+        expr.node.operation = "MULTIPLY_ADD"
+        self.assertEqual(self.exporter._map_math_expr(expr), 10.0)  # noqa: SLF001
+        expr.node.operation = "GREATER_THAN"
+        greater = {"value1": 2.0, "value2": 3.0, "in1": 1.0, "in2": 0.0}
+        self.assertEqual(self.exporter._map_math_expr(expr), greater)  # noqa: SLF001
+        expr.node.operation = "LESS_THAN"
+        self.assertEqual(self.exporter._map_math_expr(expr), {**greater, "value1": 3.0, "value2": 2.0})  # noqa: SLF001
+
+
+class UnrealGlassTest(unittest.TestCase):
+    """Opacity of transmissive surfaces exported for Unreal."""
+
+    def setUp(self) -> None:
+        """Load the recipe with logging silenced and prepare a scratch folder."""
+        self.recipe = _load_recipe()
+        self.recipe.log = lambda _msg: None
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "glass.mtlx"
+
+    def _opacity(self, *inputs: str) -> tuple[int, str | None]:
+        ports = "".join(f"<input {attrs} />" for attrs in inputs)
+        self.path.write_text(
+            f'<materialx version="1.39"><standard_surface name="s" type="surfaceshader">{ports}'
+            "</standard_surface></materialx>",
+            encoding="utf-8",
+        )
+        changed = self.recipe._open_mtlx_glass_for_unreal(str(self.path))  # noqa: SLF001
+        port = ET.parse(self.path).getroot().find(".//input[@name='opacity']")  # noqa: S314
+        return changed, None if port is None else port.get("value")
+
+    def test_glass_becomes_see_through(self) -> None:
+        """Clear glass opens up by its transmission, also when the file has no opacity."""
+        clear = 'name="transmission" type="float" value="1"'
+        solid = 'name="opacity" type="color3" value="1,1,1"'
+        self.assertEqual(self._opacity(clear, solid), (1, "0,0,0"))
+        self.assertEqual(self._opacity(clear), (1, "0,0,0"))
+        partial = 'name="transmission" type="float" value="0.75"'
+        self.assertEqual(self._opacity(partial, solid), (1, "0.25,0.25,0.25"))
+        cutout = 'name="opacity" type="color3" value="0.5,0.5,0.5"'
+        self.assertEqual(self._opacity(partial, cutout), (1, "0.125,0.125,0.125"))
+
+    def test_tinted_glass_keeps_its_colour(self) -> None:
+        """The more light a tint blocks, the more of the glass stays visible."""
+        clear = 'name="transmission" type="float" value="1"'
+        red = 'name="transmission_color" type="color3" value="0.8,0.02,0.1"'
+        self.assertEqual(self._opacity(clear, red), (1, "0.98,0.98,0.98"))
+        white = 'name="transmission_color" type="color3" value="1,1,1"'
+        self.assertEqual(self._opacity(clear, white), (1, "0,0,0"))
+        textured = 'name="transmission_color" type="color3" nodename="n"'
+        self.assertEqual(self._opacity(clear, textured), (0, None))
+
+    def test_other_surfaces_are_left_alone(self) -> None:
+        """Solid materials and textured inputs keep their opacity."""
+        solid = 'name="opacity" type="color3" value="1,1,1"'
+        self.assertEqual(self._opacity('name="transmission" type="float" value="0"', solid), (0, "1,1,1"))
+        self.assertEqual(self._opacity(solid), (0, "1,1,1"))
+        self.assertEqual(self._opacity('name="transmission" type="float" nodename="n"', solid), (0, "1,1,1"))
+        textured = 'name="opacity" type="color3" nodename="n"'
+        self.assertEqual(self._opacity('name="transmission" type="float" value="1"', textured), (0, None))
 
 
 class ExportStampTest(unittest.TestCase):
