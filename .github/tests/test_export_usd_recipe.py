@@ -302,6 +302,31 @@ class PrincipledInputsTest(unittest.TestCase):
         self.assertEqual(specular, 1.0)
         self.assertAlmostEqual(((ior - 1) / (ior + 1)) ** 2, 0.08)
 
+    def test_ramp_keeps_every_stop(self) -> None:
+        """Each stop counts, and unused ones repeat the last colour."""
+        black, red, blue = [0, 0, 0, 1], [1, 0, 0, 1], [0, 0, 1, 1]
+        stops = [(0.0, black), (0.5, red), (0.75, blue)]
+        count, padded = self.exporter._ramp_stops(stops)  # noqa: SLF001
+        self.assertEqual(count, 3)
+        self.assertEqual(padded, stops + [(1.0, blue)] * 7)
+        self.assertEqual(self.exporter._ramp_stops(stops[:1])[0], 2)  # noqa: SLF001
+
+    def test_math_operands(self) -> None:
+        """Multiply Add uses all three values, and comparisons return 0 or 1."""
+        sockets = [SimpleNamespace(identifier=name) for name in ("Value", "Value_001", "Value_002")]
+        expr = mock.MagicMock()
+        expr.node.inputs = sockets
+        expr.socket = lambda index, _type: (2.0, 3.0, 4.0)[index]
+        expr.mul, expr.plus = (lambda a, b: a * b), (lambda a, b: a + b)
+        expr.add = lambda _nodedef, _label, inputs: inputs
+        expr.node.operation = "MULTIPLY_ADD"
+        self.assertEqual(self.exporter._map_math_expr(expr), 10.0)  # noqa: SLF001
+        expr.node.operation = "GREATER_THAN"
+        greater = {"value1": 2.0, "value2": 3.0, "in1": 1.0, "in2": 0.0}
+        self.assertEqual(self.exporter._map_math_expr(expr), greater)  # noqa: SLF001
+        expr.node.operation = "LESS_THAN"
+        self.assertEqual(self.exporter._map_math_expr(expr), {**greater, "value1": 3.0, "value2": 2.0})  # noqa: SLF001
+
 
 class UnrealGlassTest(unittest.TestCase):
     """Opacity of transmissive surfaces exported for Unreal."""

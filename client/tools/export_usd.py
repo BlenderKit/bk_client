@@ -64,7 +64,9 @@ new export (the Client reuses any existing output file).
   displacement no longer moves the surface, Hue/Saturation/Value and Blackbody
   keep their colours, sRGB textures are tagged and glass is exported as glass.
 - 7: glass exported for Unreal is see-through instead of solid black, and
-  specular level, coat, subsurface and sheen are exported.
+  specular level, coat, subsurface and sheen are exported. Colour ramps keep
+  their last colour, Math nodes their clamp and Multiply Add, and materials
+  read mesh attributes (not in Unreal, which cannot).
 """
 
 
@@ -2121,6 +2123,8 @@ def export_materialx_sidecar(out_usd: str, *, normal_map_target: str = "preserve
         "optimize_document": True,
         "advanced_validation": False,
         "performance_monitoring": False,
+        # Unreal's importer has no per-name mesh attributes.
+        "mesh_attributes": normal_map_target != "unreal",
     }
 
     materials = [m for m in bpy.data.materials if m.users > 0 and m.use_nodes]
