@@ -425,5 +425,40 @@ class ExportStampTest(unittest.TestCase):
         self.assertGreaterEqual(self.recipe.EXPORT_FORMAT_VERSION, 2)
 
 
+class ScatteredInstancesTest(unittest.TestCase):
+    """Objects scattered by particle systems and Geometry Nodes."""
+
+    def setUp(self) -> None:
+        """Load the recipe with logging silenced."""
+        self.recipe = _load_recipe()
+        self.recipe.log = lambda _msg: None
+
+    def _scene(self, *objects: SimpleNamespace) -> None:
+        self.recipe.bpy = SimpleNamespace(context=SimpleNamespace(scene=SimpleNamespace(objects=list(objects))))
+
+    def test_scene_without_scatter_is_not_evaluated(self) -> None:
+        """Plain meshes need no depsgraph evaluation (the fake bpy has none)."""
+        self._scene(SimpleNamespace(type="MESH", modifiers=[SimpleNamespace(type="BEVEL")]))
+        self.assertEqual(self.recipe._collect_scattered_instances(), [])  # noqa: SLF001
+
+    def test_every_rendered_particle_is_shown(self) -> None:
+        """The export evaluates the viewport, which may show only part of the particles."""
+        settings = SimpleNamespace(display_percentage=10, child_percent=5, rendered_child_count=100)
+        modifier = SimpleNamespace(
+            type="PARTICLE_SYSTEM",
+            show_viewport=False,
+            show_render=True,
+            particle_system=SimpleNamespace(settings=settings),
+        )
+        self.recipe._show_all_particles(SimpleNamespace(modifiers=[modifier]))  # noqa: SLF001
+        self.assertTrue(modifier.show_viewport)
+        self.assertEqual((settings.display_percentage, settings.child_percent), (100, 100))
+
+    def test_no_instances_leaves_the_file_alone(self) -> None:
+        """Nothing is opened when nothing was scattered."""
+        count = self.recipe._author_usd_instances("missing.usd", [], point_instancer=False)  # noqa: SLF001
+        self.assertEqual(count, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
