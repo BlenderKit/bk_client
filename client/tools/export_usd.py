@@ -45,7 +45,7 @@ from typing import Any
 
 import bpy  # type: ignore[import-not-found]
 
-EXPORT_FORMAT_VERSION = 7
+EXPORT_FORMAT_VERSION = 8
 """Version of the exported USD layout, written next to it in ``<stem>.export.json``.
 
 Bump it when an export change means cached exports must be redone; callers
@@ -67,6 +67,8 @@ new export (the Client reuses any existing output file).
   specular level, coat, subsurface and sheen are exported. Colour ramps keep
   their last colour, Math nodes their clamp and Multiply Add, and materials
   read mesh attributes (not in Unreal, which cannot).
+- 8: objects scattered by particle systems or Geometry Nodes (leaves, grass)
+  are exported as instances instead of being left out.
 """
 
 
@@ -1356,6 +1358,185 @@ def _remove_objects(objects: list) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Particle and Geometry Nodes instances
+# ---------------------------------------------------------------------------
+
+
+def _show_all_particles(obj: Any) -> None:
+    """Make the viewport evaluation of *obj* scatter what a render would."""
+    for modifier in obj.modifiers:
+        if modifier.type != "PARTICLE_SYSTEM":
+            continue
+        modifier.show_viewport = modifier.show_render
+        settings = modifier.particle_system.settings
+        settings.display_percentage = 100
+        settings.child_percent = settings.rendered_child_count
+
+
+def _collect_scattered_instances() -> list:
+    """Bake what particle systems and Geometry Nodes scatter into prototypes.
+
+    :func:`_sanitize_meshes_for_usd_export` replaces every mesh by its baked
+    geometry and clears its modifiers, which drops the instances they create:
+    trees lost all their leaves. The scattered objects are often not in the
+    scene either, so the per-material split never saw them.
+
+    Each distinct scattered mesh is added to the scene below its emitter as
+    ``<name>_instances/<name>_prototype/<name>_part``, so the mesh passes
+    process it like any other object. After the USD export,
+    :func:`_author_usd_instances` repeats the prototype at every placement.
+    (``wm.usd_export`` can write instances itself, but takes minutes for a few
+    thousand and makes some of them reference themselves.)
+
+    Returns:
+      One ``(group name, prototype name, matrices)`` per emitter and mesh, the
+      matrices being local to the emitter.
+    """
+    emitters = [
+        o
+        for o in bpy.context.scene.objects
+        if o.type == "MESH" and any(m.type in ("PARTICLE_SYSTEM", "NODES") for m in o.modifiers)
+    ]
+    if not emitters:
+        return []
+    for obj in emitters:
+        _show_all_particles(obj)
+
+    names = {o.name for o in emitters}
+    meshes: dict[Any, Any] = {}
+    placements: dict[Any, list] = {}
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    for instance in depsgraph.object_instances:
+        if not instance.is_instance or instance.parent is None or instance.parent.original.name not in names:
+            continue
+        source = instance.object
+        if source.type != "MESH" and source.type not in _CURVE_OBJECT_TYPES:
+            continue
+        key = (source.original.name, source.data.as_pointer())
+        if key not in meshes:
+            try:
+                if source.original.name == instance.parent.original.name:
+                    # Geometry made by the nodes: baking the object would return the emitter itself.
+                    mesh = source.data.copy()
+                else:
+                    mesh = bpy.data.meshes.new_from_object(source, preserve_all_data_layers=True, depsgraph=depsgraph)
+                    for index, slot in enumerate(source.material_slots[: len(mesh.materials)]):
+                        # The slot may take its material from the object, which the baked mesh ignores.
+                        mesh.materials[index] = slot.material.original if slot.material else None
+            except Exception as exc:
+                log(f"instances: bake failed for {source.name!r}: {exc}")
+                mesh = None
+            meshes[key] = mesh
+        if meshes[key] is not None and len(meshes[key].polygons):
+            placements.setdefault((instance.parent.original.name, key), []).append(instance.matrix_world.copy())
+
+    groups = []
+    for (emitter_name, key), matrices in placements.items():
+        emitter = bpy.data.objects[emitter_name]
+        parent = emitter
+        for suffix, data in (("instances", None), ("prototype", None), ("part", meshes[key])):
+            obj = bpy.data.objects.new(f"{key[0]}_{suffix}", data)
+            bpy.context.scene.collection.objects.link(obj)
+            obj.parent = parent
+            parent = obj
+        prototype = parent.parent
+        to_local = emitter.matrix_world.inverted_safe()
+        groups.append((prototype.parent.name, prototype.name, [to_local @ m for m in matrices]))
+
+    for emitter in {bpy.data.objects[name] for name, _ in placements}:
+        for modifier in [m for m in emitter.modifiers if m.type == "PARTICLE_SYSTEM"]:
+            emitter.modifiers.remove(modifier)
+        if not emitter.show_instancer_for_render:
+            # Renders show only what it scatters. The object stays, as the parent of the instances.
+            emitter.modifiers.clear()
+            emitter.data = bpy.data.meshes.new(f"{emitter.name}_emitter")
+    log(f"instances: {sum(len(g[2]) for g in groups)} instance(s) in {len(groups)} group(s)")
+    return groups
+
+
+_INSTANCES_PER_PROTOTYPE = 100
+"""Maya's import time grows with the square of the instances sharing one mesh."""
+
+
+def _author_usd_instances(usd_path: str, groups: list, *, point_instancer: bool) -> int:
+    """Repeat each prototype of :func:`_collect_scattered_instances` in *usd_path*.
+
+    With *point_instancer* a group becomes one ``PointInstancer``, which Unreal
+    draws as a single instanced component. Maya's importer ignores those, so
+    otherwise every placement is an instanceable reference to a prototype.
+
+    Args:
+      usd_path: exported USD crate to edit in place
+      groups: result of :func:`_collect_scattered_instances`
+      point_instancer: write ``PointInstancer`` prims instead of references
+
+    Returns:
+      The number of instances written.
+
+    Raises:
+      RuntimeError: If a prototype is missing from the exported file.
+    """
+    if not groups:
+        return 0
+    from pxr import Usd
+
+    stage = Usd.Stage.Open(usd_path)
+    paths = {prim.GetName(): prim.GetPath() for prim in stage.TraverseAll()}
+    write = _write_point_instancer if point_instancer else _write_instance_prims
+    for group_name, prototype_name, matrices in groups:
+        prototype = paths.get(_usd_safe_name(prototype_name))
+        if prototype is None or prototype.GetParentPath().name != _usd_safe_name(group_name):
+            raise RuntimeError(f"instance prototype {prototype_name!r} was not exported")
+        write(stage, prototype, matrices)
+    stage.GetRootLayer().Save()
+    return sum(len(matrices) for _, _, matrices in groups)
+
+
+def _write_point_instancer(stage: Any, prototype: Any, matrices: list) -> None:
+    """Turn the parent of *prototype* into a ``PointInstancer`` of it."""
+    from pxr import Gf, Usd, UsdGeom
+
+    placed = [matrix.decompose() for matrix in matrices]
+    instancer = UsdGeom.PointInstancer.Define(stage, prototype.GetParentPath())
+    instancer.CreatePrototypesRel().SetTargets([prototype])
+    instancer.CreateProtoIndicesAttr([0] * len(placed))
+    instancer.CreatePositionsAttr([Gf.Vec3f(*location) for location, _, _ in placed])
+    instancer.CreateOrientationsAttr([Gf.Quath(q.w, q.x, q.y, q.z) for _, q, _ in placed])
+    instancer.CreateScalesAttr([Gf.Vec3f(*scale) for _, _, scale in placed])
+    extent = instancer.ComputeExtentAtTime(Usd.TimeCode.Default(), Usd.TimeCode.Default())
+    if extent:
+        instancer.CreateExtentAttr(extent)
+
+
+def _write_instance_prims(stage: Any, prototype: Any, matrices: list) -> None:
+    """Add one instanceable prim per matrix, in batches with a prototype copy each.
+
+    The prototypes become ``class`` prims, which are not drawn themselves.
+    """
+    from pxr import Gf, Sdf
+
+    layer = stage.GetRootLayer()
+    stem = prototype.GetParentPath().name.replace("_instances", "")
+    with Sdf.ChangeBlock():
+        group = layer.GetPrimAtPath(prototype.GetParentPath())
+        for start in range(0, len(matrices), _INSTANCES_PER_PROTOTYPE):
+            batch = Sdf.PrimSpec(group, f"{stem}_batch_{start // _INSTANCES_PER_PROTOTYPE}", Sdf.SpecifierDef, "Xform")
+            source = batch.path.AppendChild(prototype.name)
+            Sdf.CopySpec(layer, prototype, layer, source)
+            layer.GetPrimAtPath(source).specifier = Sdf.SpecifierClass
+            for index, matrix in enumerate(matrices[start : start + _INSTANCES_PER_PROTOTYPE], start):
+                prim = Sdf.PrimSpec(batch, f"{stem}_{index}", Sdf.SpecifierDef, "Xform")
+                prim.referenceList.prependedItems.append(Sdf.Reference(primPath=source))
+                prim.instanceable = True
+                transform = Sdf.AttributeSpec(prim, "xformOp:transform", Sdf.ValueTypeNames.Matrix4d)
+                # Blender matrices act on column vectors, USD ones on row vectors.
+                transform.default = Gf.Matrix4d([list(row) for row in matrix.transposed()])
+                order = Sdf.AttributeSpec(prim, "xformOpOrder", Sdf.ValueTypeNames.TokenArray, Sdf.VariabilityUniform)
+                order.default = ["xformOp:transform"]
+        del group.nameChildren[prototype.name]
+
+
+# ---------------------------------------------------------------------------
 # MaterialX sidecar export (vendored bl_mtlx exporter)
 # ---------------------------------------------------------------------------
 # Blender's native wm.usd_export MaterialX network only covers the subset of
@@ -2573,6 +2754,9 @@ def export_to_usd(
     status("Converting curves to meshes")
     curve_sources = _convert_curves_to_meshes()
 
+    status("Collecting instances")
+    instance_groups = _collect_scattered_instances()
+
     status("Splitting multi-material meshes")
     _split_meshes_by_material()
     progress(0.62, "Split materials")
@@ -2655,6 +2839,10 @@ def export_to_usd(
 
     progress(0.70, "Generating USD")
     bpy.ops.wm.usd_export(**accepted)
+    if instance_groups:
+        status("Writing instances")
+        count = _author_usd_instances(out_usd, instance_groups, point_instancer=normal_map_target == "unreal")
+        log(f"instances: wrote {count}")
     progress(0.90, "Exported USD")
 
     primary = out_usd
