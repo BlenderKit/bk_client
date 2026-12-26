@@ -1313,6 +1313,28 @@ def _map_layer_weight(expr):
     return fresnel
 
 
+def _map_geometry(expr):
+    """Geometry -> position, except Backfacing: 1 where the normal points away from the viewer.
+
+    MaterialX's view direction runs from the viewer to the surface.
+    """
+    used = {socket.name for socket in expr.node.outputs if socket.is_linked}
+    if "Backfacing" in used:
+        normal = expr.add("ND_normal_vector3", "normal", {"space": "world"})
+        view = expr.add("ND_viewdirection_vector3", "view", {"space": "world"})
+        cosine = expr.add("ND_dotproduct_vector3", "cos", {"in1": normal, "in2": view})
+        operands = {"value1": cosine, "value2": 0.0, "in1": 1.0, "in2": 0.0}
+        backfacing = expr.add("ND_ifgreater_float", "backfacing", operands)
+        if used == {"Backfacing"}:
+            return backfacing
+    position = expr.add("ND_position_vector3", "position", {})
+    if "Backfacing" in used:
+        if not hasattr(expr.builder, "output_aliases"):
+            expr.builder.output_aliases = {}
+        expr.builder.output_aliases[(position[0], "Backfacing")] = backfacing
+    return position
+
+
 def _map_rgb_to_bw(expr):
     """RGB to BW: Rec.709 linear luminance, as Blender's default scene-linear space."""
     color = expr.named("Color", "vector3")
@@ -1592,6 +1614,9 @@ def map_node_with_schema_enhanced(
             is_connected, value_or_node, _type_str = get_input_value_or_connection(node, blender_input, exported_nodes)
 
             if is_connected:
+                # Outputs with a source of their own (Backfacing, Facing) were resolved by _export_node.
+                sources = getattr(builder, "input_nodes_by_index", {})
+                value_or_node = sources.get(_socket_index(node, blender_input), value_or_node)
                 # Connected input - use robust connection mapping
                 # Get the source node type and output name
                 source_node_type = None
@@ -1921,7 +1946,7 @@ class NodeMapper:
             "COMBXYZ": NodeMapper.map_merge_vector,  # Blender node.type for Combine XYZ
             "TEX_MUSGRAVE": NodeMapper.map_musgrave_texture_enhanced,
             # New utility nodes
-            "NEW_GEOMETRY": NodeMapper.map_geometry_info_enhanced,
+            "NEW_GEOMETRY": _expr_mapper(_map_geometry),
             "OBJECT_INFO": NodeMapper.map_object_info_enhanced,
             "LIGHT_PATH": NodeMapper.map_light_path_enhanced,
             "FRESNEL": _expr_mapper(_map_fresnel),
@@ -3157,7 +3182,7 @@ class NodeMapper:
         node,
         builder: MaterialXBuilder,
         input_nodes: dict,  # noqa: ARG004
-        input_nodes_by_index: dict | None = None,  # noqa: ARG004
+        input_nodes_by_index: dict | None = None,
         blender_node=None,  # noqa: ARG004
         constant_manager=None,  # noqa: ARG004
         exported_nodes=None,
@@ -3194,6 +3219,7 @@ class NodeMapper:
         try:
             is_connected, value_or_node, _type_str = get_input_value_or_connection(node, "Fac", exported_nodes)
             if is_connected:
+                value_or_node = (input_nodes_by_index or {}).get(0, value_or_node)  # honours per-output sources
                 # MaterialX ramp reads texcoord.x, while Blender's ramp takes a float factor.
                 output_name = getattr(builder, "input_outputs_by_index", {}).get(0, "out")
                 source = builder.nodes.get(value_or_node)
@@ -3451,27 +3477,6 @@ class NodeMapper:
         )
 
     # New utility node mappers
-    @staticmethod
-    def map_geometry_info_enhanced(
-        node,
-        builder: MaterialXBuilder,
-        input_nodes: dict,  # noqa: ARG004
-        input_nodes_by_index: dict | None = None,  # noqa: ARG004
-        blender_node=None,  # noqa: ARG004
-        constant_manager=None,
-        exported_nodes=None,
-    ) -> str:
-        """Enhanced geometry info mapping with type-safe input creation."""
-        return map_node_with_schema_enhanced(
-            node,
-            builder,
-            NODE_SCHEMAS["NEW_GEOMETRY"],
-            "position",
-            "vector3",
-            constant_manager,
-            exported_nodes,
-        )
-
     @staticmethod
     def map_object_info_enhanced(
         node,
@@ -4216,6 +4221,7 @@ class MaterialXExporter:
         try:
             # Index-wired mappers read this to connect the right output of multi-output sources.
             self.builder.input_outputs_by_index = input_outputs_by_index
+            self.builder.input_nodes_by_index = input_nodes_by_index
             # Pass constant_manager to schema-driven mappers
             node_name = mapper(
                 node,

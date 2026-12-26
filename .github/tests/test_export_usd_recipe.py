@@ -327,6 +327,25 @@ class PrincipledInputsTest(unittest.TestCase):
         expr.node.operation = "LESS_THAN"
         self.assertEqual(self.exporter._map_math_expr(expr), {**greater, "value1": 3.0, "value2": 2.0})  # noqa: SLF001
 
+    def test_backfacing_compares_normal_and_view(self) -> None:
+        """Backfacing is the side facing the viewer; other Geometry outputs stay the position."""
+        for used, aliased in (({"Backfacing"}, False), ({"Backfacing", "Position"}, True), ({"Position"}, False)):
+            with self.subTest(used=used):
+                expr, added = mock.MagicMock(), {}
+                expr.builder = SimpleNamespace()
+                names = ("Position", "Backfacing")
+                expr.node.outputs = [SimpleNamespace(name=name, is_linked=name in used) for name in names]
+                expr.add = lambda _nodedef, label, inputs, added=added: added.update({label: inputs}) or (label, "out")
+                result = self.exporter._map_geometry(expr)  # noqa: SLF001
+                self.assertEqual(result[0], "position" if "Position" in used else "backfacing")
+                if "Backfacing" in used:
+                    self.assertEqual(added["cos"], {"in1": ("normal", "out"), "in2": ("view", "out")})
+                    self.assertEqual((added["normal"], added["view"]), ({"space": "world"}, {"space": "world"}))
+                    expected = {"value1": ("cos", "out"), "value2": 0.0, "in1": 1.0, "in2": 0.0}
+                    self.assertEqual(added["backfacing"], expected)
+                aliases = {("position", "Backfacing"): ("backfacing", "out")} if aliased else {}
+                self.assertEqual(getattr(expr.builder, "output_aliases", {}), aliases)
+
 
 class UnrealGlassTest(unittest.TestCase):
     """Opacity of transmissive surfaces exported for Unreal."""

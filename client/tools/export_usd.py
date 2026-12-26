@@ -45,7 +45,7 @@ from typing import Any
 
 import bpy  # type: ignore[import-not-found]
 
-EXPORT_FORMAT_VERSION = 8
+EXPORT_FORMAT_VERSION = 9
 """Version of the exported USD layout, written next to it in ``<stem>.export.json``.
 
 Bump it when an export change means cached exports must be redone; callers
@@ -69,6 +69,8 @@ new export (the Client reuses any existing output file).
   read mesh attributes (not in Unreal, which cannot).
 - 8: objects scattered by particle systems or Geometry Nodes (leaves, grass)
   are exported as instances instead of being left out.
+- 9: materials that treat back faces differently get the real side of the
+  surface instead of colours mixed by the position in the scene.
 """
 
 
