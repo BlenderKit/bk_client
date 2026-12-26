@@ -270,6 +270,26 @@ class SurfaceConversionTest(unittest.TestCase):
                 output = next(iter(material.node_tree.nodes))
                 self.assertEqual(output.inputs["Displacement"].is_linked, not dropped)
 
+    def test_vertex_color_attribute(self) -> None:
+        """Only a linked mesh attribute that fits vertex colours is chosen."""
+        types = {"Col": "BYTE_COLOR", "mask": "FLOAT", "dir": "FLOAT_VECTOR"}
+        mesh = SimpleNamespace(attributes={name: SimpleNamespace(data_type=kind) for name, kind in types.items()})
+        self.recipe.bpy = SimpleNamespace(data=SimpleNamespace(meshes=[SimpleNamespace(attributes={}), mesh]))
+        for name, used, source, expected in (
+            ("Col", "Fac", "GEOMETRY", "Col"),
+            ("mask", "Fac", "GEOMETRY", "mask"),
+            ("Col", "Alpha", "GEOMETRY", ""),
+            ("Col", "", "GEOMETRY", ""),
+            ("Col", "Fac", "OBJECT", ""),
+            ("dir", "Vector", "GEOMETRY", ""),
+            ("missing", "Fac", "GEOMETRY", ""),
+        ):
+            with self.subTest(name=name, used=used, source=source):
+                outputs = [SimpleNamespace(name=used or "Fac", is_linked=bool(used))]
+                node = SimpleNamespace(type="ATTRIBUTE", attribute_type=source, attribute_name=name, outputs=outputs)
+                material = SimpleNamespace(node_tree=SimpleNamespace(nodes=[node]))
+                self.assertEqual(self.recipe._vertex_color_attribute(material), expected)  # noqa: SLF001
+
 
 class PrincipledInputsTest(unittest.TestCase):
     """Blender 4 Principled BSDF inputs in the MaterialX exporter."""
@@ -326,6 +346,28 @@ class PrincipledInputsTest(unittest.TestCase):
         self.assertEqual(self.exporter._map_math_expr(expr), greater)  # noqa: SLF001
         expr.node.operation = "LESS_THAN"
         self.assertEqual(self.exporter._map_math_expr(expr), {**greater, "value1": 3.0, "value2": 2.0})  # noqa: SLF001
+
+    def test_unreal_attribute_reads_vertex_colors(self) -> None:
+        """The chosen attribute is decoded from the vertex colours; others are still read by name."""
+        for kind, chosen, result in (
+            ("color4", "Col", "decoded"),
+            ("float", "Col", "value"),
+            ("float", "", "attribute"),
+        ):
+            with self.subTest(kind=kind, chosen=chosen):
+                expr, added = mock.MagicMock(), {}
+                expr.builder = SimpleNamespace(vertex_color=chosen)
+                expr.node.attribute_name = "Col"
+                expr.node.outputs = [SimpleNamespace(name="Fac", is_linked=True)]
+                expr.add = lambda _nodedef, label, inputs, added=added: added.update({label: inputs}) or (label, "out")
+                with mock.patch.object(self.exporter, "_mesh_attribute_type", return_value=kind):
+                    self.assertEqual(self.exporter._map_attribute(expr), (result, "out"))  # noqa: SLF001
+                self.assertEqual("attribute" in added, not chosen)
+                if chosen:
+                    self.assertEqual(added["decoded"], {"in1": ("vertex_color", "out"), "in2": 2.2})
+                if kind == "color4":
+                    aliases = expr.builder.output_aliases
+                    self.assertEqual(aliases[("decoded", "Fac")], ("average", "out"))
 
     def test_backfacing_compares_normal_and_view(self) -> None:
         """Backfacing is the side facing the viewer; other Geometry outputs stay the position."""

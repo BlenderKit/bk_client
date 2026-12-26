@@ -1375,6 +1375,13 @@ def _map_attribute(expr):
     if kind == "texcoord":  # the USD export renames UV maps
         uv = expr.add("ND_texcoord_vector2", "texcoord", {})
         result, kind = expr.add("ND_convert_vector2_vector3", "uv3", {"in": uv}), "vector3"
+    elif node.attribute_name == getattr(expr.builder, "vertex_color", ""):
+        encoded = expr.add("ND_geomcolor_color3", "vertex_color", {})
+        result = expr.add("ND_power_color3FA", "decoded", {"in1": encoded, "in2": 2.2})  # Unreal hands out sRGB values
+        if kind == "float":
+            result = expr.add("ND_extract_color3", "value", {"in": result, "index": 0})
+        else:
+            kind = "color3"
     else:
         primvar = re.sub(r"\W", "_", node.attribute_name, flags=re.ASCII)  # as Blender's USD export names it
         result = expr.add(f"ND_geompropvalue_{kind}", "attribute", {"geomprop": primvar})
@@ -3544,6 +3551,8 @@ class MaterialXExporter:
 
         # Whether the target reads mesh attributes (USD primvars) in materials
         self.mesh_attributes = self.options.get("mesh_attributes", True)
+        # Mesh attribute that the target reads as the mesh's vertex colours instead of by name.
+        self.vertex_color = self.options.get("vertex_color", "")
 
         # Phase 3 enhancements
         self.optimize_document = self.options.get("optimize_document", True)
@@ -4160,8 +4169,10 @@ class MaterialXExporter:
         self.logger.info("  *** ENTERING _export_node for %s ***", node.name)
         # Get the mapper for this node type
         mapper = NodeMapper.get_node_mapper(node.type)
-        if node.type == "ATTRIBUTE" and not (self.mesh_attributes and _mesh_attribute_type(node)):
-            mapper = None
+        if node.type == "ATTRIBUTE":
+            readable = self.mesh_attributes or (self.vertex_color and node.attribute_name == self.vertex_color)
+            if not (readable and _mesh_attribute_type(node)):
+                mapper = None
         if not mapper:
             self.logger.warning("  Warning: No mapper found for node type '%s' (%s)", node.type, node.name)
             self.logger.warning("  Available mappers: %s", list(NodeMapper.get_node_mapper.__defaults__ or []))
@@ -4222,6 +4233,7 @@ class MaterialXExporter:
             # Index-wired mappers read this to connect the right output of multi-output sources.
             self.builder.input_outputs_by_index = input_outputs_by_index
             self.builder.input_nodes_by_index = input_nodes_by_index
+            self.builder.vertex_color = self.vertex_color
             # Pass constant_manager to schema-driven mappers
             node_name = mapper(
                 node,
