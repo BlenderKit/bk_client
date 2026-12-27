@@ -45,7 +45,7 @@ from typing import Any
 
 import bpy  # type: ignore[import-not-found]
 
-EXPORT_FORMAT_VERSION = 8
+EXPORT_FORMAT_VERSION = 9
 """Version of the exported USD layout, written next to it in ``<stem>.export.json``.
 
 Bump it when an export change means cached exports must be redone; callers
@@ -69,6 +69,9 @@ new export (the Client reuses any existing output file).
   read mesh attributes (not in Unreal, which cannot).
 - 8: objects scattered by particle systems or Geometry Nodes (leaves, grass)
   are exported as instances instead of being left out.
+- 9: materials that treat back faces differently get the real side of the
+  surface instead of colours mixed by the position in the scene. Unreal gets
+  the mesh attribute a material reads as vertex colours, not as magenta.
 """
 
 
@@ -1173,6 +1176,80 @@ def _sanitize_meshes_for_usd_export() -> None:
     rebuilt = len({mesh.as_pointer() for _, mesh in baked})
 
     log(f"sanitize: rebuilt {rebuilt} mesh(es), {failed} failed")
+
+
+# ---------------------------------------------------------------------------
+# Vertex colours (Unreal)
+# ---------------------------------------------------------------------------
+# Unreal's MaterialX importer reads a mesh's one set of vertex colours, but no
+# attribute by name. Blender exports the colour attribute "displayColor" as them.
+
+_VERTEX_COLOR_FIELDS = {"FLOAT": ("value", 1), "FLOAT_COLOR": ("color", 4), "BYTE_COLOR": ("color", 4)}
+
+
+def _vertex_color_attribute(material: Any) -> str:
+    """Return the first mesh attribute *material* reads that vertex colours can hold, or ``""``."""
+    for node in material.node_tree.nodes:
+        if node.type != "ATTRIBUTE" or node.attribute_type != "GEOMETRY":
+            continue
+        used = {socket.name for socket in node.outputs if socket.is_linked}
+        if not used or "Alpha" in used:
+            continue
+        found = (mesh.attributes.get(node.attribute_name) for mesh in bpy.data.meshes)
+        attribute = next((item for item in found if item is not None), None)
+        if attribute is not None and attribute.data_type in _VERTEX_COLOR_FIELDS:
+            return node.attribute_name
+    return ""
+
+
+def _corner_colors(mesh: Any, name: str, corners: dict[str, Any]) -> Any:
+    """Return the RGB of attribute *name* per face corner, black where the mesh has none, as Blender reads it."""
+    import numpy as np
+
+    attribute = mesh.attributes.get(name)
+    if attribute is None or attribute.data_type not in _VERTEX_COLOR_FIELDS or attribute.domain not in corners:
+        return np.zeros((len(mesh.loops), 3), dtype=np.float32)
+    field, size = _VERTEX_COLOR_FIELDS[attribute.data_type]
+    values = np.empty(len(attribute.data) * size, dtype=np.float32)
+    attribute.data.foreach_get(field, values)
+    values = values.reshape(-1, size)[corners[attribute.domain]]
+    return np.clip(values[:, :3] if size > 1 else np.repeat(values, 3, axis=1), 0.0, 1.0)
+
+
+def _write_vertex_colors(names: dict[str, str]) -> int:
+    """Write the attribute each face's material reads (*names*: material -> attribute) as vertex colours.
+
+    Returns the number of meshes written.
+    """
+    import numpy as np
+
+    written: set[int] = set()
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH" or obj.data.as_pointer() in written:
+            continue
+        mesh = obj.data
+        slots = [names.get(slot.material.name, "") if slot.material else "" for slot in obj.material_slots]
+        if not any(slots) or not len(mesh.loops):
+            continue
+        vertices = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", vertices)
+        totals, materials = (np.empty(len(mesh.polygons), dtype=np.int32) for _ in range(2))
+        mesh.polygons.foreach_get("loop_total", totals)
+        mesh.polygons.foreach_get("material_index", materials)
+        faces = np.repeat(np.arange(len(mesh.polygons)), totals)
+        corners = {"CORNER": np.arange(len(mesh.loops)), "POINT": vertices, "FACE": faces}
+        colors = np.ones((len(mesh.loops), 4), dtype=np.float32)
+        for index, name in enumerate(slots):
+            if name:
+                mask = materials[faces] == index
+                colors[mask, :3] = _corner_colors(mesh, name, corners)[mask]
+        existing = mesh.attributes.get("displayColor")
+        if existing is not None:
+            mesh.attributes.remove(existing)
+        layer = mesh.color_attributes.new("displayColor", "FLOAT_COLOR", "CORNER")
+        layer.data.foreach_set("color", colors.ravel())
+        written.add(mesh.as_pointer())
+    return len(written)
 
 
 # ---------------------------------------------------------------------------
@@ -2304,7 +2381,7 @@ def export_materialx_sidecar(out_usd: str, *, normal_map_target: str = "preserve
         "optimize_document": True,
         "advanced_validation": False,
         "performance_monitoring": False,
-        # Unreal's importer has no per-name mesh attributes.
+        # Unreal's importer has no per-name mesh attributes, only one set of vertex colours.
         "mesh_attributes": normal_map_target != "unreal",
     }
 
@@ -2329,7 +2406,10 @@ def export_materialx_sidecar(out_usd: str, *, normal_map_target: str = "preserve
             "success": False,
         }
         try:
-            result = exporter(mat, out_path, mtlx_logger, options)
+            vertex_color = _vertex_color_attribute(mat) if normal_map_target == "unreal" else ""
+            if vertex_color:
+                entry["vertex_color"] = vertex_color
+            result = exporter(mat, out_path, mtlx_logger, {**options, "vertex_color": vertex_color})
             entry["success"] = bool(result.get("success"))
             unsupported = result.get("unsupported_nodes") or []
             if unsupported:
@@ -2776,6 +2856,9 @@ def export_to_usd(
     status("Sanitizing meshes for USD export")
     _sanitize_meshes_for_usd_export()
     _remove_objects(curve_sources)
+    if normal_map_target == "unreal" and mtlx_mapping:
+        names = {entry["name"]: entry["vertex_color"] for entry in mtlx_mapping["materials"] if "vertex_color" in entry}
+        log(f"vertex colours: wrote {_write_vertex_colors(names)} mesh(es)")
     progress(0.68, "Sanitized meshes")
 
     status("Generating USD")
