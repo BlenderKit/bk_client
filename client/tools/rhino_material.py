@@ -51,6 +51,17 @@ def get_resolution_from_file_path(file_path):
     return "blend"
 
 
+def texture_file_name(name):
+    """Return a plain file name, so the texture always lands in the textures folder.
+
+    Folders and drive letters in an image name are dropped.
+    """
+    name = name.replace("\\", "/").split("/")[-1].split(":")[-1]
+    if name in ("", ".", ".."):
+        return "texture"
+    return name
+
+
 def get_texture_filepath(tex_dir_path, image, source_path=""):
     """blenderkit/unpack_asset_bg.py:get_texture_filepath."""
     if source_path:
@@ -63,6 +74,7 @@ def get_texture_filepath(tex_dir_path, image, source_path=""):
     image_file_name = bpy.path.basename(path)
     if image_file_name == "":
         image_file_name = image.name.split(".")[0]
+    image_file_name = texture_file_name(image_file_name)
     file_path_original = os.path.join(tex_dir_path, image_file_name)
     file_path_final = file_path_original
     i = 0
