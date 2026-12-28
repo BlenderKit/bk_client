@@ -112,6 +112,15 @@ const authorizationDoc = "## Authorization\n" +
 	"\n" +
 	"Read the file for each request, as the token changes when the Client restarts.\n" +
 	"\n" +
+	"Before a request, call `GET /hello` without the token on the same connection:\n" +
+	"\n" +
+	"1. Send new random text in the `Blendkit-Client-Challenge` header.\n" +
+	"2. After the response, read the token file and compute\n" +
+	"   `hex(HMAC-SHA256(token, challenge + \":\" + port))`, with the token as in the file.\n" +
+	"3. Continue with the token only if it equals the `Blendkit-Client-Proof` response header.\n" +
+	"\n" +
+	"Older Clients answer `/hello` with 404.\n" +
+	"\n" +
 	"The body of a POST request has to have the `application/json` content type, optionally\n" +
 	"with a charset. Other types are answered with 415.\n" +
 	"\n" +

@@ -381,6 +381,7 @@ func newServeMux() *http.ServeMux {
 	mux.HandleFunc("/", indexHandler)
 	mux.HandleFunc("/network/health", networkHealthHandler)
 	mux.HandleFunc("/page/unlock", pageUnlockHandler)
+	mux.HandleFunc("/hello", helloHandler)
 
 	// BASIC functionality
 	mux.HandleFunc("/report", reportHandler)

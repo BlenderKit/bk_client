@@ -41,6 +41,8 @@ func TestLocalRequests(t *testing.T) {
 		{name: "add-on GET", method: "GET", path: "/settings/get", token: token, want: 200},
 		{name: "own page", method: "POST", path: "/settings/set", origin: own, site: "same-origin", token: token, want: 200},
 		{name: "own page unlock", method: "POST", path: "/page/unlock", origin: own, site: "same-origin", want: 200},
+		{name: "hello", method: "GET", path: "/hello", want: 200},
+		{name: "hello from the website", method: "GET", path: "/hello", origin: site, site: "cross-site", want: 403},
 		{name: "status page", method: "GET", path: "/", site: "none", want: 200},
 		{name: "status page via IPv6", method: "GET", path: "/", host: "[::1]:62485", want: 200},
 		{name: "status page HEAD", method: "HEAD", path: "/", want: 200},
@@ -113,6 +115,7 @@ func TestRoutesWithoutToken(t *testing.T) {
 		"/dev":                  apispec.AccessOwnPage,
 		"/consumer/exchange/":   apispec.AccessOpen,
 		"/page/unlock":          apispec.AccessOwnPage,
+		"/hello":                apispec.AccessOwnPage,
 		"/bkclientjs/status":    apispec.AccessWebsite,
 		"/bkclientjs/get_asset": apispec.AccessWebsite,
 	}

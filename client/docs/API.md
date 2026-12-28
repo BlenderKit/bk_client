@@ -27,6 +27,15 @@ The token is in a file readable only by the user, named by the port of the Clien
 
 Read the file for each request, as the token changes when the Client restarts.
 
+Before a request, call `GET /hello` without the token on the same connection:
+
+1. Send new random text in the `Blendkit-Client-Challenge` header.
+2. After the response, read the token file and compute
+   `hex(HMAC-SHA256(token, challenge + ":" + port))`, with the token as in the file.
+3. Continue with the token only if it equals the `Blendkit-Client-Proof` response header.
+
+Older Clients answer `/hello` with 404.
+
 The body of a POST request has to have the `application/json` content type, optionally
 with a charset. Other types are answered with 415.
 
@@ -38,6 +47,7 @@ with a charset. Other types are answered with 415.
 |---|---|---|:---:|:---:|---|---|
 | GET | `/` | own page |  |  | Client status page | — |
 | POST | `/page/unlock` | own page |  |  | Get the token for the Client's own page | `PageUnlockData` |
+| GET | `/hello` | own page |  |  | Check the connection to the Client | — |
 | GET | `/network/health` | token |  |  | Network reachability status | — |
 | POST | `/report` | token | ✓ |  | Poll for tasks | `GetReportData` |
 | POST | `/report_event` | token | ✓ |  | Report a telemetry event | `ReportEventData` |
@@ -175,6 +185,13 @@ Exchanges a one-time code for the Client token. The tray icon opens the status p
 
 - **Handler:** `pageUnlockHandler`
 - **Request body:** JSON `PageUnlockData` (Go struct in package main)
+
+#### `GET /hello`
+
+Answers the Blendkit-Client-Challenge header with the Blendkit-Client-Proof header and status 204. See Authorization in API.md for how the proof is computed.
+
+- **Handler:** `helloHandler`
+- **Request notes:** header `Blendkit-Client-Challenge`: new random text for each call, at most 128 characters
 
 #### `GET /network/health`
 

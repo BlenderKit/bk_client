@@ -1,9 +1,12 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -77,5 +80,54 @@ func TestPageCodes(t *testing.T) {
 	pageCodes.Unlock()
 	if redeemPageCode(expired) {
 		t.Error("expired code was accepted")
+	}
+}
+
+func TestHelloProof(t *testing.T) {
+	setClientVersion(t, "1.14.0")
+	port := "62485"
+	oldPort := Port
+	Port = &port
+	t.Cleanup(func() { Port = oldPort })
+	handler := newLocalServer(port)
+	hello := func(challenge string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/hello", nil)
+		req.Host = "127.0.0.1:" + port
+		if challenge != "" {
+			req.Header.Set(challengeHeader, challenge)
+		}
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	rr := hello("abc")
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("status = %d", rr.Code)
+	}
+	if got, want := rr.Header().Get(proofHeader), clientProof(clientToken, "abc", port); got != want {
+		t.Errorf("proof = %q, want %q", got, want)
+	}
+	for name, other := range map[string]string{
+		"challenge": clientProof(clientToken, "abd", port),
+		"port":      clientProof(clientToken, "abc", "65425"),
+		"token":     clientProof("other", "abc", port),
+	} {
+		if rr.Header().Get(proofHeader) == other {
+			t.Errorf("the proof does not depend on the %s", name)
+		}
+	}
+	for _, challenge := range []string{"", strings.Repeat("a", maxChallengeLength+1)} {
+		if rr := hello(challenge); rr.Code != http.StatusBadRequest || rr.Header().Get(proofHeader) != "" {
+			t.Errorf("challenge of %d characters: status = %d, proof = %q", len(challenge), rr.Code, rr.Header().Get(proofHeader))
+		}
+	}
+}
+
+// The add-on tests expect the same value, so that both sides compute the same proof.
+func TestClientProofValue(t *testing.T) {
+	const want = "2e0d42de8a877c125745f4fb5188f12a59185d3e84c60d7742cfbcc753b9eb14"
+	if got := clientProof("token", "challenge", "62485"); got != want {
+		t.Errorf("proof = %q, want %q", got, want)
 	}
 }

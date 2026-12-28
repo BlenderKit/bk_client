@@ -18,7 +18,7 @@ const (
 	// AccessToken is the default: add-ons and the Client's own pages, which send
 	// the Client token.
 	AccessToken Access = ""
-	// AccessOwnPage is for the Client's own pages, which are opened without the token.
+	// AccessOwnPage is for the Client's own pages and local programs, without the token.
 	AccessOwnPage Access = "own page"
 	// AccessWebsite is for pages on https://*.blendkit.com.
 	AccessWebsite Access = "website"
@@ -96,6 +96,13 @@ func Routes() []Route {
 			Summary:     "Get the token for the Client's own page",
 			Description: "Exchanges a one-time code for the Client token. The tray icon opens the status page and the dev dashboard with such a code, valid for one minute.",
 			Handler:     "pageUnlockHandler", RequestType: "PageUnlockData",
+		},
+		{
+			Path: "/hello", Methods: []string{"GET"}, Access: AccessOwnPage, Versioned: false, Tag: "core",
+			Summary:     "Check the connection to the Client",
+			Description: "Answers the Blendkit-Client-Challenge header with the Blendkit-Client-Proof header and status 204. See Authorization in API.md for how the proof is computed.",
+			Handler:     "helloHandler",
+			RequestNote: "header `Blendkit-Client-Challenge`: new random text for each call, at most 128 characters",
 		},
 		{
 			Path: "/network/health", Methods: []string{"GET"}, Versioned: false, Tag: "core",
