@@ -2811,16 +2811,17 @@ func CreateComment(data CreateCommentData) {
 		TaskErrorCh <- &TaskError{AppID: data.AppID, TaskID: taskUUID, Error: shortened_err, MessageDetailed: err.Error()}
 		return
 	}
-	defer resp.Body.Close()
+	defer post_resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		_, respString, _ := ParseFailedHTTPResponse(resp)
-		err := fmt.Errorf("create comment - POST: %s (%s)", respString, resp.Status)
+	// 201 when published, 202 when held for moderation.
+	if post_resp.StatusCode < 200 || post_resp.StatusCode > 299 {
+		_, respString, _ := ParseFailedHTTPResponse(post_resp)
+		err := fmt.Errorf("create comment - POST: %s (%s)", respString, post_resp.Status)
 		TaskErrorCh <- &TaskError{AppID: data.AppID, TaskID: taskUUID, Error: err}
 		return
 	}
 
-	err = RespIsJSON(resp)
+	err = RespIsJSON(post_resp)
 	if err != nil {
 		err = fmt.Errorf("create comment - POST: %w", err)
 		TaskErrorCh <- &TaskError{AppID: data.AppID, TaskID: taskUUID, Error: err}
