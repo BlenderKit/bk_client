@@ -249,6 +249,10 @@ func RefreshTokenHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// refreshedTokensMessage tells add-ons that a finished login task is a refresh and not
+// a new login. The Blender add-on compares the text, so do not change it.
+const refreshedTokensMessage = "Refreshed tokens obtained"
+
 // RefreshToken refreshes the access token using the refresh token. It calls GetTokens with the refresh token and "refresh_token" grant type.
 // If the request is successful, it creates Tasks with status finished for all appIDs with the response JSON -> refreshing the token in all add-ons.
 // If the request fails, it creates error Tasks with structured refresh metadata so
@@ -275,7 +279,7 @@ func RefreshToken(data RefreshTokenData) {
 			task.MessageDetailed = errDetails
 			task.Status = "error"
 		} else {
-			task.Message = "Refreshed tokens obtained"
+			task.Message = refreshedTokensMessage
 			task.Status = "finished"
 		}
 		Tasks[appID][task.TaskID] = task

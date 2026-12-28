@@ -381,6 +381,7 @@ func newServeMux() *http.ServeMux {
 	mux.HandleFunc("/", indexHandler)
 	mux.HandleFunc("/network/health", networkHealthHandler)
 	mux.HandleFunc("/page/unlock", pageUnlockHandler)
+	mux.HandleFunc("/hello", helloHandler)
 
 	// BASIC functionality
 	mux.HandleFunc("/report", reportHandler)
@@ -3212,6 +3213,11 @@ func CompleteUploadFileBlocking(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// uploadFileError adds which file failed. The add-on parses this format in upload_errors.py.
+func uploadFileError(file UploadFile, err error) error {
+	return fmt.Errorf(`uploading %s "%s": %w`, file.Type, filepath.Base(file.FilePath), err)
+}
+
 // UploadAssetData uploads asset data to S3. If response is not OK, it will return the JSON of the error response and error.
 func UploadAssetData(files []UploadFile, data AssetUploadRequestData, metadataResp AssetsCreateResponse, isMainFileUpload bool, taskID string) (json.RawMessage, error) {
 	for _, file := range files { // will be empty if only metadata is uploaded
@@ -3227,7 +3233,7 @@ func UploadAssetData(files []UploadFile, data AssetUploadRequestData, metadataRe
 				BKLog.Printf("%s Proxor upload skipped (server may not support prxc fileType yet): %v", EmoWarning, err)
 				continue
 			}
-			return nil, err
+			return nil, uploadFileError(file, err)
 		}
 
 		err = uploadFileToS3(file, upload_info_json, data.AppID, taskID, data.Preferences.APIKey, data.UploadData.AddonVersion, data.UploadData.PlatformVersion)
@@ -3236,7 +3242,7 @@ func UploadAssetData(files []UploadFile, data AssetUploadRequestData, metadataRe
 				BKLog.Printf("%s Proxor S3 upload failed (non-fatal): %v", EmoWarning, err)
 				continue
 			}
-			return nil, err
+			return nil, uploadFileError(file, err)
 		}
 	}
 
@@ -3426,14 +3432,11 @@ func uploadFileToS3(file UploadFile, uploadInfo S3UploadInfoResponse, appID int,
 	defer valResp.Body.Close()
 
 	if valResp.StatusCode >= 400 {
-		valRespData, err := io.ReadAll(valResp.Body)
-		if err != nil {
-			return fmt.Errorf("upload validation failed (%d) AND failed to read upload validation response: %w", valResp.StatusCode, err)
-		}
+		respJSON, respString, _ := ParseFailedHTTPResponse(valResp)
 		var valRespJSON UploadValidationResponse
-		err = json.Unmarshal(valRespData, &valRespJSON)
-		if err != nil {
-			return fmt.Errorf("upload validation failed (%d) AND failed to unmarshal upload validation response to JSON: %w", valResp.StatusCode, err)
+		if err := json.Unmarshal(respJSON, &valRespJSON); err != nil || valRespJSON.Detail == "" {
+			// The detail can also be a list or an object with a message per field.
+			return fmt.Errorf("upload validation failed (%d): %s", valResp.StatusCode, respString)
 		}
 		return fmt.Errorf("upload validation failed (%d): %v", valResp.StatusCode, valRespJSON.Detail)
 	}
@@ -3477,12 +3480,12 @@ func PackBlendFile(data AssetUploadRequestData, metadata AssetsCreateResponse, i
 
 			JSON, err := json.Marshal(data)
 			if err != nil {
-				log.Fatal(err)
+				return files, fmt.Errorf("packed file data could not be encoded: %w", err)
 			}
 
 			err = os.WriteFile(datafile, JSON, 0644)
 			if err != nil {
-				log.Fatal(err)
+				return files, fmt.Errorf("packed file data could not be written: %w", err)
 			}
 			if err := checkBlenderExecutable(export_data.BinaryPath); err != nil {
 				return files, err

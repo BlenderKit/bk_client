@@ -15,7 +15,7 @@
       "name": "GPL-2.0-or-later"
     },
     "title": "Blendkit-Client API",
-    "version": "1.14.4"
+    "version": "1.14.5"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -886,6 +886,29 @@
         "tags": [
           "deprecated"
         ]
+      }
+    },
+    "/hello": {
+      "get": {
+        "description": "Answers the Blendkit-Client-Challenge header with the Blendkit-Client-Proof header and status 204. See Authorization in API.md for how the proof is computed.\n\nheader `Blendkit-Client-Challenge`: new random text for each call, at most 128 characters",
+        "operationId": "helloHandler",
+        "responses": {
+          "200": {
+            "description": "Successful response."
+          },
+          "400": {
+            "description": "Bad request (invalid or unparseable body)."
+          },
+          "500": {
+            "description": "Internal server error."
+          }
+        },
+        "security": [],
+        "summary": "Check the connection to the Client",
+        "tags": [
+          "core"
+        ],
+        "x-access": "own page"
       }
     },
     "/network/health": {

@@ -19,7 +19,9 @@
 package main
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -117,6 +119,35 @@ func writePrivateFile(path, content string) error {
 		os.Remove(file.Name())
 	}
 	return err
+}
+
+// Headers of the /hello handshake, see helloHandler.
+const (
+	challengeHeader    = "Blendkit-Client-Challenge"
+	proofHeader        = "Blendkit-Client-Proof"
+	maxChallengeLength = 128
+)
+
+// clientProof is the answer to a challenge. It contains the port, so that it is not
+// valid for a Client on another one.
+func clientProof(token, challenge, port string) string {
+	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write([]byte(challenge + ":" + port))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// helloHandler lets local programs check that they talk to the Client which stored the
+// token file. They call it before other requests on the same connection, and send the
+// token only after the proof matches.
+func helloHandler(w http.ResponseWriter, r *http.Request) {
+	challenge := r.Header.Get(challengeHeader)
+	if challenge == "" || len(challenge) > maxChallengeLength {
+		http.Error(w, "Missing or too long "+challengeHeader, http.StatusBadRequest)
+		return
+	}
+	w.Header().Set(proofHeader, clientProof(clientToken, challenge, *Port))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // pageCodes are one-time codes with which the tray opens the Client's own pages.

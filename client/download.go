@@ -159,6 +159,28 @@ func syncDirsBidirectional(sourceDir, targetDir string) error {
 	return syncDirs(targetDir, sourceDir)
 }
 
+// checkZipEntries refuses entries that would unpack outside the target folder or as a link.
+func checkZipEntries(files []*zip.File) error {
+	for _, f := range files {
+		// Backslash counts as a separator on every OS: archives made on Windows use it.
+		if !filepath.IsLocal(filepath.FromSlash(strings.ReplaceAll(f.Name, `\`, "/"))) {
+			return fmt.Errorf("archive entry %q points outside the asset folder", f.Name)
+		}
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("archive entry %q is a symbolic link", f.Name)
+		}
+	}
+	return nil
+}
+
+// Limits for unpacking one asset archive. The largest stored asset file is about 4 GB
+// and a .blend unpacks to about three times its packed size, so real archives stay
+// well below these.
+var (
+	maxZipExtractBytes int64 = 20 << 30 // 20 GiB
+	maxZipEntries            = 100_000
+)
+
 // extractZip extracts zipPath into targetDir.
 func extractZip(zipPath, targetDir string) error {
 	r, err := zip.OpenReader(zipPath)
@@ -166,6 +188,13 @@ func extractZip(zipPath, targetDir string) error {
 		return err
 	}
 	defer r.Close()
+	if len(r.File) > maxZipEntries {
+		return fmt.Errorf("archive has %d entries, more than the limit of %d", len(r.File), maxZipEntries)
+	}
+	if err := checkZipEntries(r.File); err != nil {
+		return err
+	}
+	remaining := maxZipExtractBytes
 	for _, f := range r.File {
 		path := filepath.Join(targetDir, f.Name)
 		if f.FileInfo().IsDir() {
@@ -186,13 +215,17 @@ func extractZip(zipPath, targetDir string) error {
 			rc.Close()
 			return err
 		}
-		if _, err := io.Copy(out, rc); err != nil {
-			out.Close()
-			rc.Close()
-			return err
-		}
+		// Count the bytes really written, the sizes in the archive headers may be wrong.
+		written, err := io.Copy(out, io.LimitReader(rc, remaining+1))
 		out.Close()
 		rc.Close()
+		if err != nil {
+			return err
+		}
+		if written > remaining {
+			return fmt.Errorf("archive unpacks to more than the limit of %d bytes", maxZipExtractBytes)
+		}
+		remaining -= written
 	}
 	return nil
 }
