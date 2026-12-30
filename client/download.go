@@ -288,7 +288,15 @@ func doAssetDownload(
 		Progress: 0,
 		Message:  "Getting filepaths",
 	}
-	downloadFilePaths := GetDownloadFilepaths(downloadAssetData, downloadDirs, fileName)
+	downloadFilePaths, err := GetDownloadFilepaths(downloadAssetData, downloadDirs, fileName)
+	if err != nil {
+		TaskErrorCh <- &TaskError{
+			AppID:  appID,
+			TaskID: taskID,
+			Error:  err,
+		}
+		return
+	}
 	// Keep a copy for result we send back to add-on (may differ when we extract archives)
 	resultFilePaths := make([]string, len(downloadFilePaths))
 	copy(resultFilePaths, downloadFilePaths)
@@ -595,10 +603,13 @@ func downloadAssetSources(urls []string, filePath string, uploadFileSize int, ap
 }
 
 // should return ['/Users/ag/blenderkit_data/models/kitten_0992088b-fb84-4c69-bb6e-426272970c8b/kitten_2K_d5368c9d-092e-4319-afe1-dd765de6da01.blend']
-func GetDownloadFilepaths(downloadAssetData DownloadAssetData, downloadDirs []string, filename string) []string {
+func GetDownloadFilepaths(downloadAssetData DownloadAssetData, downloadDirs []string, filename string) ([]string, error) {
 	filePaths := []string{}
 	filename = ServerToLocalFilename(filename, downloadAssetData.Name)
-	assetDirName := GetAssetDirectoryName(downloadAssetData.Name, downloadAssetData.ID)
+	assetDirName, err := GetAssetDirectoryName(downloadAssetData.Name, downloadAssetData.ID)
+	if err != nil {
+		return nil, err
+	}
 	for _, dir := range downloadDirs {
 		assetDirPath := filepath.Join(dir, assetDirName)
 		if _, err := os.Stat(assetDirPath); os.IsNotExist(err) {
@@ -610,7 +621,7 @@ func GetDownloadFilepaths(downloadAssetData DownloadAssetData, downloadDirs []st
 
 	// For Mac and Linux, we can return the file paths as they are.
 	if runtime.GOOS != "windows" {
-		return filePaths
+		return filePaths, nil
 	}
 
 	// On Windows we need to check if path is not too long
@@ -620,7 +631,7 @@ func GetDownloadFilepaths(downloadAssetData DownloadAssetData, downloadDirs []st
 			filteredWinPaths = append(filteredWinPaths, filePath)
 		}
 	}
-	return filteredWinPaths
+	return filteredWinPaths, nil
 }
 
 // GetSignedURL fetches a signed CDN URL for a pre-selected AssetFile.
@@ -637,6 +648,9 @@ func GetSignedURL(sceneID string, file AssetFile, apiKey, addonVersion, platform
 }
 
 func GetSignedURLs(ctx context.Context, sceneID string, file AssetFile, apiKey, addonVersion, platformVersion string, appID int) ([]string, int, error) {
+	if err := checkServiceURL(file.DownloadURL); err != nil {
+		return nil, 0, fmt.Errorf("invalid download metadata URL: %w", err)
+	}
 	reqData := url.Values{}
 	reqData.Set("scene_uuid", sceneID)
 
@@ -647,7 +661,11 @@ func GetSignedURLs(ctx context.Context, sceneID string, file AssetFile, apiKey, 
 	req.Header = getHeaders(apiKey, *SystemID, addonVersion, platformVersion, appID)
 	req.URL.RawQuery = reqData.Encode()
 
-	resp, err := ClientAPI.Do(req)
+	client := *ClientAPI
+	client.CheckRedirect = func(redirect *http.Request, _ []*http.Request) error {
+		return checkServiceURL(redirect.URL.String())
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, safeDownloadError(err)
 	}

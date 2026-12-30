@@ -391,13 +391,17 @@ func ServerToLocalFilename(serverFilename, assetName string) string {
 
 // GetAssetDirectoryName returns the name of the directory in which resolution files will be stored.
 // Function mirrors: paths.py/get_asset_directory_name()
-func GetAssetDirectoryName(assetName, assetID string) string {
+// The asset ID has to be a canonical UUID.
+func GetAssetDirectoryName(assetName, assetID string) (string, error) {
+	if parsed, err := uuid.Parse(assetID); err != nil || parsed.String() != assetID {
+		return "", fmt.Errorf("invalid asset ID %q", assetID)
+	}
 	slugifiedName := Slugify(assetName)
 	if len(slugifiedName) > 16 {
 		slugifiedName = slugifiedName[:16]
 	}
 
-	return fmt.Sprintf("%s_%s", slugifiedName, assetID)
+	return fmt.Sprintf("%s_%s", slugifiedName, assetID), nil
 }
 
 // PluralizeAssetType returns the plural form of the asset type string.
