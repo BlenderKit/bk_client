@@ -105,6 +105,7 @@ func TestDownloadURLWrapperFallback(t *testing.T) {
 				}
 			}))
 			defer server.Close()
+			setServer(t, server.URL)
 			previousAPI, previousDownloads := ClientAPI, ClientDownloads
 			ClientAPI, ClientDownloads = server.Client(), server.Client()
 			t.Cleanup(func() { ClientAPI, ClientDownloads = previousAPI, previousDownloads })
@@ -891,4 +892,63 @@ func TestSyncDirsBidirectionalErrors(t *testing.T) {
 			t.Error("Target directory was not created")
 		}
 	})
+}
+
+func TestGetSignedURLsServer(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		json.NewEncoder(writer).Encode(map[string]string{"filePath": "https://example.com/file.blend"})
+	}))
+	defer server.Close()
+	setServer(t, "https://www.blendkit.com")
+	previousAPI := ClientAPI
+	ClientAPI = server.Client()
+	t.Cleanup(func() { ClientAPI = previousAPI })
+
+	file := AssetFile{FileType: "blend", DownloadURL: server.URL + "/api/v1/downloads/x/"}
+	if _, _, err := GetSignedURLs(context.Background(), "scene", file, "key", "", "", 0); err == nil {
+		t.Error("metadata of another server was accepted")
+	}
+	if requests.Load() != 0 {
+		t.Error("another server was requested")
+	}
+}
+
+func TestGetDownloadFilepathsInvalidID(t *testing.T) {
+	dir := t.TempDir()
+	for _, id := range []string{"a/b", `a\b`, "cat", ""} {
+		data := DownloadAssetData{Name: "asset", ID: id}
+		if paths, err := GetDownloadFilepaths(data, []string{filepath.Join(dir, "models")}, "file.blend"); err == nil {
+			t.Errorf("asset id %q gave download paths %v", id, paths)
+		}
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("directories created for an invalid asset id: %v", entries)
+	}
+}
+
+func TestGetSignedURLsRedirect(t *testing.T) {
+	var otherRequests atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		otherRequests.Add(1)
+		json.NewEncoder(writer).Encode(map[string]string{"filePath": "https://example.com/file.blend"})
+	}))
+	defer other.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Redirect(writer, request, other.URL+"/metadata", http.StatusFound)
+	}))
+	defer server.Close()
+	setServer(t, server.URL)
+	previousAPI := ClientAPI
+	ClientAPI = server.Client()
+	t.Cleanup(func() { ClientAPI = previousAPI })
+
+	file := AssetFile{FileType: "blend", DownloadURL: server.URL + "/api/v1/downloads/x/"}
+	if _, _, err := GetSignedURLs(context.Background(), "scene", file, "key", "", "", 0); err == nil {
+		t.Error("metadata of another server was accepted after a redirect")
+	}
+	if otherRequests.Load() != 0 {
+		t.Error("another server was requested after a redirect")
+	}
 }

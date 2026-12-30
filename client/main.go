@@ -3990,7 +3990,11 @@ func bkclientjsGetAsset(appID int, apiKey, assetBaseID, assetID, resolution stri
 	}
 
 	fileName = ServerToLocalFilename(fileName, assetData.Name)
-	assetDirName := GetAssetDirectoryName(assetData.Name, string(assetData.ID))
+	assetDirName, err := GetAssetDirectoryName(assetData.Name, string(assetData.ID))
+	if err != nil {
+		BKLog.Printf("%s %v", EmoBKClientJS, err)
+		return
+	}
 	pluralType := PluralizeAssetType(assetData.AssetType)
 	downloadDir := filepath.Join(targetSoftware.AssetsPath, pluralType, assetDirName)
 	os.MkdirAll(downloadDir, os.ModePerm)

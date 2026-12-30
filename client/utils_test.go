@@ -105,9 +105,14 @@ func TestGetAssetDirectoryName(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		actual := GetAssetDirectoryName(test.asset_name, test.asset_id)
-		if actual != test.expected {
-			t.Errorf("GetAssetDirectoryName(%q, %q) = %q; want %q", test.asset_name, test.asset_id, actual, test.expected)
+		actual, err := GetAssetDirectoryName(test.asset_name, test.asset_id)
+		if err != nil || actual != test.expected {
+			t.Errorf("GetAssetDirectoryName(%q, %q) = %q, %v; want %q", test.asset_name, test.asset_id, actual, err, test.expected)
+		}
+	}
+	for _, id := range []string{"", "a/b", "953ae6c1-7fcd-4521-8924-a092b5022a0a/", "{953ae6c1-7fcd-4521-8924-a092b5022a0a}", "953AE6C1-7FCD-4521-8924-A092B5022A0A"} {
+		if name, err := GetAssetDirectoryName("cat", id); err == nil {
+			t.Errorf("GetAssetDirectoryName(%q, %q) = %q; want an error", "cat", id, name)
 		}
 	}
 }
