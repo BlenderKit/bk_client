@@ -45,7 +45,7 @@ from typing import Any
 
 import bpy  # type: ignore[import-not-found]
 
-EXPORT_FORMAT_VERSION = 9
+EXPORT_FORMAT_VERSION = 10
 """Version of the exported USD layout, written next to it in ``<stem>.export.json``.
 
 Bump it when an export change means cached exports must be redone; callers
@@ -312,10 +312,35 @@ def _surface_shaders(socket: Any, seen: set | None = None) -> list:
         seen.add(node.name)
         if node.type in ("MIX_SHADER", "ADD_SHADER", "REROUTE"):
             for upstream in node.inputs:
-                found += _surface_shaders(upstream, seen)
+                if upstream.type == "SHADER":  # not the factor of a Mix Shader
+                    found += _surface_shaders(upstream, seen)
         else:
             found.append(node)
     return found
+
+
+def _glass_sources(shaders: list) -> dict[str, Any]:
+    """Return the sockets that describe the glass made by *shaders*, by Principled BSDF input; empty if it is none."""
+    kinds = {node.type for node in shaders}
+    if "BSDF_PRINCIPLED" in kinds:
+        return {}
+    glass = next((node for node in shaders if node.type in ("BSDF_GLASS", "BSDF_REFRACTION")), None)
+    if glass is not None:
+        return {
+            "Base Color": glass.inputs["Color"],
+            "Roughness": glass.inputs["Roughness"],
+            "IOR": glass.inputs["IOR"],
+            "Normal": glass.inputs["Normal"],
+        }
+    glossy = [node for node in shaders if node.type in ("BSDF_GLOSSY", "BSDF_ANISOTROPIC")]
+    if glossy and kinds <= {"BSDF_TRANSPARENT", "BSDF_GLOSSY", "BSDF_ANISOTROPIC"} and "BSDF_TRANSPARENT" in kinds:
+        clear = next(node for node in shaders if node.type == "BSDF_TRANSPARENT")
+        return {
+            "Base Color": clear.inputs["Color"],
+            "Roughness": glossy[0].inputs["Roughness"],
+            "Normal": glossy[0].inputs["Normal"],
+        }
+    return {}
 
 
 def _convert_glass_shaders() -> int:
@@ -323,8 +348,9 @@ def _convert_glass_shaders() -> int:
 
     Neither the MaterialX nor the UsdPreviewSurface export knows those shaders
     and would write a grey opaque surface. A Mix with Transparent, the usual way
-    to make cheap window glass, is reduced to its glass. Materials that also use
-    a Principled BSDF are left alone, as that one is exported.
+    to make cheap window glass, is reduced to its glass; so is glass made only
+    of Transparent and Glossy shaders. Materials that also use a Principled BSDF
+    are left alone, as that one is exported.
 
     Returns:
         How many materials were changed.
@@ -338,22 +364,15 @@ def _convert_glass_shaders() -> int:
         output = next((node for node in outputs if node.is_active_output), None)
         if output is None:
             continue
-        shaders = _surface_shaders(output.inputs["Surface"])
-        glass = next((node for node in shaders if node.type in ("BSDF_GLASS", "BSDF_REFRACTION")), None)
-        if glass is None or any(node.type == "BSDF_PRINCIPLED" for node in shaders):
+        sources = _glass_sources(_surface_shaders(output.inputs["Surface"]))
+        if not sources:
             continue
         shader = tree.nodes.new("ShaderNodeBsdfPrincipled")
         shader.inputs["Transmission Weight"].default_value = 1.0
-        for source, target in (
-            ("Color", "Base Color"),
-            ("Roughness", "Roughness"),
-            ("IOR", "IOR"),
-            ("Normal", "Normal"),
-        ):
-            socket = glass.inputs[source]
+        for target, socket in sources.items():
             if socket.links:
                 tree.links.new(socket.links[0].from_socket, shader.inputs[target])
-            elif source != "Normal":
+            elif target != "Normal":
                 shader.inputs[target].default_value = socket.default_value
         tree.links.new(shader.outputs["BSDF"], output.inputs["Surface"])
         changed += 1
@@ -641,6 +660,10 @@ def _copy_node_state(src, dst) -> None:
             continue
         with contextlib.suppress(Exception):
             dst_socket.default_value = src_socket.default_value
+    if src.type in ("RGB", "VALUE", "NORMAL"):  # these keep their value on the output
+        for src_socket, dst_socket in zip(src.outputs, dst.outputs, strict=False):
+            if hasattr(src_socket, "default_value"):
+                dst_socket.default_value = src_socket.default_value
 
 
 _NODE_COPY_SKIP = frozenset(
