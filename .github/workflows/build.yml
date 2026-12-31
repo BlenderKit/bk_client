@@ -468,6 +468,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      matrix_small: ${{ steps.set-matrix.outputs.matrix_small }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -477,10 +478,13 @@ jobs:
         run: python .github/make-tests-matrix.py >> $GITHUB_OUTPUT
 
   blenderkit_TESTS_ubuntu_x86_64:
+    name: TESTS ubuntu (${{ matrix.version }})
     needs: [make_blenderkit_tests_matrix, build_linux_x86_64, get_version]
     continue-on-error: true
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
+      max-parallel: 6 # jobs start in the order of the matrix: latest versions first
       matrix: ${{ fromJSON(needs.make_blenderkit_tests_matrix.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
@@ -509,41 +513,34 @@ jobs:
       - name: Single binary build
         run: python dev.py build --client-build prebuilt
 
-      - name: Cache Blender
-        id: blenderBinaryCache
-        uses: actions/cache@v6
+      - name: Set up Blender
+        id: blender
+        uses: ./.github/actions/setup-blender
         with:
-          path: $HOME/blender
-          key: blender-${{matrix.version}}-${{matrix.sha}}
-      - name: Check Blender binary exists
-        id: blenderBinaryCheck
-        run: test -f $HOME/blender/blender || echo "BLENDER_BINARY_MISSING=true" >> $GITHUB_OUTPUT
-      - name: Download Blender
-        if: steps.blenderBinaryCheck.outputs.BLENDER_BINARY_MISSING == 'true'
-        run: curl -fL --retry 3 --retry-all-errors --retry-delay 5 --connect-timeout 20 "${{ matrix.download_url }}" -o "$HOME/blender.tar.xz"
-      - name: Mkdir
-        run: mkdir {$HOME/.local/bin,$HOME/blender} -p
-      - name: Extract Blender
-        if: steps.blenderBinaryCheck.outputs.BLENDER_BINARY_MISSING == 'true'
-        run: tar -xf $HOME/blender.tar.xz -C $HOME/blender --strip-components=1
-      - name: Add Blender to PATH
-        run: ln -s $HOME/blender/blender $HOME/.local/bin/blender
+          version: ${{ matrix.version }}
+          sha: ${{ matrix.sha }}
+          download_url: ${{ matrix.download_url }}
+          required: ${{ matrix.required }}
       - name: TEST
+        if: steps.blender.outputs.available == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python dev.py test --client-build prebuilt --install-at $HOME/.config/blender/${{matrix.version_x_y}}/scripts/addons
 
 
   blenderkit_TESTS_debian_x86_64:
+    name: TESTS debian (${{ matrix.version }})
+    # All versions are tested on Ubuntu, here only the newest one of each major.
     needs: [make_blenderkit_tests_matrix, build_linux_x86_64, get_version]
     continue-on-error: true
     runs-on: ubuntu-latest
     container: debian:latest
     strategy:
-      matrix: ${{ fromJSON(needs.make_blenderkit_tests_matrix.outputs.matrix) }}
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.make_blenderkit_tests_matrix.outputs.matrix_small) }}
     steps:
       - run: apt update
-      - run: apt install -y python3 curl xz-utils git libxrender1 libxxf86vm1 libxi6 libxfixes3 libxkbcommon0 libsm6 libgl1
+      - run: apt install -y python3 curl xz-utils zstd git libxrender1 libxxf86vm1 libxi6 libxfixes3 libxkbcommon0 libsm6 libgl1
       - run: git config --global --add safe.directory $PWD
 
       - uses: actions/checkout@v7
@@ -570,42 +567,32 @@ jobs:
       - name: Single binary build
         run: python3 dev.py build --client-build prebuilt
 
-      - name: Cache Blender
-        id: blenderBinaryCache
-        uses: actions/cache@v6
+      - name: Set up Blender
+        id: blender
+        uses: ./.github/actions/setup-blender
         with:
-          path: $HOME/blender
-          key: blender-${{matrix.version}}-${{matrix.sha}}
-      - name: Mkdir
-        run: mkdir $HOME/blender -p
-      - name: Check Blender binary exists
-        id: blenderBinaryCheck
-        run: test -f $HOME/blender/blender || echo "BLENDER_BINARY_MISSING=true" >> $GITHUB_OUTPUT
-      - name: Download Blender
-        if: steps.blenderBinaryCheck.outputs.BLENDER_BINARY_MISSING == 'true'
-        run: curl -fL --retry 3 --retry-all-errors --retry-delay 5 --connect-timeout 20 "${{ matrix.download_url }}" -o "$HOME/blender.tar.xz"
-      - name: Extract Blender
-        if: steps.blenderBinaryCheck.outputs.BLENDER_BINARY_MISSING == 'true'
-        run: tar -xf $HOME/blender.tar.xz -C $HOME/blender --strip-components=1
-
-      - run: echo $PATH
-      - name: Add Blender to PATH
-        run: ln -s $HOME/blender/blender /usr/local/bin/blender
-
+          version: ${{ matrix.version }}
+          sha: ${{ matrix.sha }}
+          download_url: ${{ matrix.download_url }}
+          required: ${{ matrix.required }}
       - name: TEST
+        if: steps.blender.outputs.available == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 dev.py test --client-build prebuilt --install-at $HOME/.config/blender/${{matrix.version_x_y}}/scripts/addons
 
   blenderkit_TESTS_fedora_x86_64:
+    name: TESTS fedora (${{ matrix.version }})
+    # All versions are tested on Ubuntu, here only the newest one of each major.
     needs: [make_blenderkit_tests_matrix, build_linux_x86_64, get_version]
     continue-on-error: true
     runs-on: ubuntu-latest
     container: fedora:latest
     strategy:
-      matrix: ${{ fromJSON(needs.make_blenderkit_tests_matrix.outputs.matrix) }}
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.make_blenderkit_tests_matrix.outputs.matrix_small) }}
     steps:
-      - run: dnf install -y git libXrender libXxf86vm libXi libXfixes mesa-libGL libxkbcommon libSM
+      - run: dnf install -y zstd git libXrender libXxf86vm libXi libXfixes mesa-libGL libxkbcommon libSM
       - run: git config --global --add safe.directory $PWD
       - uses: actions/checkout@v7
         with:
@@ -631,29 +618,16 @@ jobs:
       - name: Single binary build
         run: python dev.py build --client-build prebuilt
 
-      - name: Cache Blender
-        id: blenderBinaryCache
-        uses: actions/cache@v6
+      - name: Set up Blender
+        id: blender
+        uses: ./.github/actions/setup-blender
         with:
-          path: $HOME/blender
-          key: blender-${{matrix.version}}-${{matrix.sha}}
-      - name: Mkdir
-        run: mkdir $HOME/blender -p
-      - name: Check Blender binary exists
-        id: blenderBinaryCheck
-        run: test -f $HOME/blender/blender || echo "BLENDER_BINARY_MISSING=true" >> $GITHUB_OUTPUT
-      - name: Download Blender
-        if: steps.blenderBinaryCache.outputs.cache-hit != 'true'
-        run: curl -fL --retry 3 --retry-all-errors --retry-delay 5 --connect-timeout 20 "${{ matrix.download_url }}" -o "$HOME/blender.tar.xz"
-      - name: Extract Blender
-        if: steps.blenderBinaryCache.outputs.cache-hit != 'true'
-        run: tar -xf $HOME/blender.tar.xz -C $HOME/blender --strip-components=1
-
-      - run: echo $PATH
-      - name: Add Blender to PATH
-        run: ln -s $HOME/blender/blender /usr/local/bin/blender
-
+          version: ${{ matrix.version }}
+          sha: ${{ matrix.sha }}
+          download_url: ${{ matrix.download_url }}
+          required: ${{ matrix.required }}
       - name: TEST
+        if: steps.blender.outputs.available == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python dev.py test --client-build prebuilt --install-at $HOME/.config/blender/${{matrix.version_x_y}}/scripts/addons
