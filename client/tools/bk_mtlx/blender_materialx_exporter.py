@@ -1380,6 +1380,64 @@ def _map_layer_weight(expr):
     return fresnel
 
 
+STORED_PRIMVARS = {"world": "bk_position", "object": "bk_object_position", "normal": "bk_object_normal"}
+"""Mesh attributes holding the positions, by coordinate space, and object-space normals Blender shades with."""
+
+_STORED_TYPES = {"vector3": "", "color4": "4"}
+"""Types a stored attribute can have, with the suffix of its name.
+
+Maya's viewport mixes up attributes of one type that a material reads together,
+so each material reads one of each type at most.
+"""
+
+
+def _position(expr, space: str, inputs: dict | None = None):
+    """Surface position in *space*: the stored mesh attribute, or MaterialX's own where meshes do not carry one.
+
+    Viewers scale the asset to their own unit and Maya hands out world positions
+    even for object space, so only stored positions keep a pattern's size.
+    """
+    stored = expr.builder.add_stored(space, f"position_{expr.node.name}")
+    return (stored, "out") if stored else expr.add("ND_position_vector3", "position", inputs or {})
+
+
+def _box_coordinates(expr):
+    """Image coordinates of Blender's box projection: the two axes across the side the surface faces.
+
+    None where the material cannot read the normals.
+
+    Blender mixes up to three samples where sides meet. This picks one side, so
+    images keep a single lookup (Maya's viewport allows few) at the cost of a hard edge there.
+    """
+    stored = expr.builder.add_stored("normal", f"box_normal_{expr.node.name}")
+    if stored is None:
+        return None
+    normal = (stored, "out")
+    vector = expr.named("Vector", "vector3")
+    if not _is_ref(vector):  # unlinked images use the UV map
+        vector = expr.add("ND_convert_vector2_vector3", "box_uv", {"in": expr.add("ND_texcoord_vector2", "texcoord", {})})
+    size = expr.add("ND_absval_vector3", "box_abs", {"in": normal})
+    # Surfaces at exactly 45 degrees would flicker between two sides; prefer X, then Y.
+    size = expr.add("ND_add_vector3", "box_bias", {"in1": size, "in2": [0.002, 0.001, 0.0]})
+
+    def split(source, label):
+        node = expr.add("ND_separate3_vector3", label, {"in": source})[0]
+        return [(node, f"out{axis}") for axis in "xyz"]
+
+    def greater(a, b, yes, no):
+        return expr.add("ND_ifgreater_float", "box_pick", {"value1": a, "value2": b, "in1": yes, "in2": no})
+
+    x, y, z = split(vector, "box_co")
+    nx, ny, nz = split(normal, "box_n")
+    ax, ay, az = split(size, "box_size")
+    flipped_x, flipped_y = expr.minus(1.0, x), expr.minus(1.0, y)
+    larger_yz = expr.max(ay, az)
+    side_u = greater(ay, az, greater(ny, 0.0, flipped_x, x), greater(nz, 0.0, flipped_y, y))
+    u = greater(ax, larger_yz, greater(0.0, nx, flipped_y, y), side_u)
+    v = greater(ax, larger_yz, z, greater(ay, az, z, x))
+    return expr.add("ND_combine2_vector2", "box", {"in1": u, "in2": v})
+
+
 def _map_geometry(expr):
     """Geometry -> position, except Backfacing: 1 where the normal points away from the viewer.
 
@@ -1394,7 +1452,7 @@ def _map_geometry(expr):
         backfacing = expr.add("ND_ifgreater_float", "backfacing", operands)
         if used == {"Backfacing"}:
             return backfacing
-    position = expr.add("ND_position_vector3", "position", {})
+    position = _position(expr, "world")
     if "Backfacing" in used:
         if not hasattr(expr.builder, "output_aliases"):
             expr.builder.output_aliases = {}
@@ -1686,7 +1744,7 @@ def _map_white_noise(expr):
     elif dims == "1D":
         position = None
     else:
-        position = expr.add("ND_position_vector3", "position", {"space": "object"})
+        position = _position(expr, "object", {"space": "object"})
     if dims in ("1D", "4D") and "W" in names:
         w = expr.named("W", "float")
         offset = expr.add("ND_combine3_vector3", "w", {"in1": w, "in2": w, "in3": w}) if _is_ref(w) else [w, w, w]
@@ -1864,6 +1922,10 @@ class MaterialXBuilder:
         self.nodes = self.library_builder.nodes
         self.connections = self.library_builder.connections
         self.node_counter = self.library_builder.node_counter
+        # Types left for STORED_PRIMVARS and the ones given out; none where the meshes do not carry any.
+        self.stored_types: list[str] = []
+        self.stored: dict[str, str] = {}
+        self.box_coordinates: dict = {}  # source of the Vector input -> box projection coordinates
 
         self.logger.info(
             "MaterialXBuilder: Library builder initialized, document has %s node definitions",
@@ -1908,6 +1970,27 @@ class MaterialXBuilder:
                 text = f"{float(value):.6g}"
             node.addInput(input_name, port.getType()).setValueString(text)
         return node.getName()
+
+    def add_stored(self, kind: str, name: str) -> str | None:
+        """Add nodes reading one of STORED_PRIMVARS as a vector3; None if the material cannot read it."""
+        if kind not in self.stored:
+            if not self.stored_types:
+                return None
+            self.stored[kind] = self.stored_types.pop(0)
+        stored_type = self.stored[kind]
+        geomprop = STORED_PRIMVARS[kind] + _STORED_TYPES[stored_type]
+        if stored_type == "vector3":
+            return self.add_defined_node("ND_geompropvalue_vector3", name, geomprop=geomprop)
+        color4 = self.add_defined_node("ND_geompropvalue_color4", f"{name}_color4", geomprop=geomprop)
+        color3 = self.add_defined_node("ND_convert_color4_color3", f"{name}_color3")
+        self.connect_source((color4, "out"), color3, "in")
+        vector = self.add_defined_node("ND_convert_color3_vector3", name)
+        self.connect_source((color3, "out"), vector, "in")
+        return vector
+
+    def add_object_position(self, name: str) -> str | None:
+        """Add a node giving the object-space position, see :func:`_position`."""
+        return self.add_stored("object", name) or self.add_defined_node("ND_position_vector3", name)
 
     def connect_source(self, source, to_node: str, to_input: str) -> None:
         """Connect a ``_linked_source`` tuple (or ``(node, output)``) to ``to_node.to_input``."""
@@ -2314,6 +2397,13 @@ class NodeMapper:
         vector = node.inputs.get("Vector")
         if vector is not None and not vector.is_linked:
             builder.nodes[node_name].removeInput("texcoord")
+        if getattr(node, "projection", "FLAT") == "BOX":
+            source = _linked_source(builder, input_nodes_by_index, _socket_index(node, "Vector"))
+            if source not in builder.box_coordinates:  # the images of a material usually share theirs
+                builder.box_coordinates[source] = _box_coordinates(_Expr(node, builder, input_nodes_by_index))
+            if builder.box_coordinates[source] is not None:
+                builder.nodes[node_name].removeInput("texcoord")
+                builder.connect_source(builder.box_coordinates[source], node_name, "texcoord")
 
         # Custom logic for file/image handling
         if node.image:
@@ -2359,7 +2449,7 @@ class NodeMapper:
         linked = [o.name for o in getattr(node, "outputs", []) if getattr(o, "links", None)]
         primary = linked[0] if linked else "UV"
         if primary in ("Generated", "Object"):
-            return builder.add_node("position", f"position_{node.name}", "vector3")
+            return builder.add_object_position(f"position_{node.name}")
         if primary == "Normal":
             return builder.add_node("normal", f"normal_{node.name}", "vector3")
         return builder.add_node("texcoord", f"texcoord_{node.name}", "vector2")
@@ -2886,7 +2976,7 @@ class NodeMapper:
         vector = _linked_source(builder, input_nodes_by_index, _socket_index(node, "Vector"))
         if vector is None:
             # Blender defaults to Generated coordinates; object-space position is the closest match.
-            vector = (builder.add_defined_node("ND_position_vector3", f"noise_position_{name}"), "out")
+            vector = (builder.add_object_position(f"noise_position_{name}"), "out")
         scaled = builder.add_defined_node(
             "ND_multiply_vector3FA", f"noise_scale_{name}", in2=_input_default(node, "Scale", 5.0)
         )
@@ -2958,9 +3048,9 @@ class NodeMapper:
         if scale_socket is not None and not scale_socket.is_linked:
             scale = float(scale_socket.default_value)
 
-        if not vec_connected and scale != 1.0:
+        if not vec_connected and (scale != 1.0 or builder.stored_types or builder.stored):
             # Unlinked means Generated coordinates in Blender, which are exported as the position.
-            vec_src = builder.add_node("position", f"position_{node.name}", "vector3")
+            vec_src = builder.add_object_position(f"position_{node.name}")
             vec_connected = True
         if vec_connected and scale != 1.0:
             mul_name = builder.add_node("multiply", f"vorscale_{node.name}", "vector3")
@@ -3674,6 +3764,8 @@ class MaterialXExporter:
         self.mesh_attributes = self.options.get("mesh_attributes", True)
         # Mesh attribute that the target reads as the mesh's vertex colours instead of by name.
         self.vertex_color = self.options.get("vertex_color", "")
+        # Whether the exported meshes carry STORED_PRIMVARS for materials to read.
+        self.stored_positions = self.options.get("stored_positions", False)
 
         # Phase 3 enhancements
         self.optimize_document = self.options.get("optimize_document", True)
@@ -3789,6 +3881,7 @@ class MaterialXExporter:
 
             self.logger.info("Found Principled BSDF node: %s", principled_node.name)
             self.builder = MaterialXBuilder(self.material.name, self.logger, self.materialx_version)
+            self.builder.stored_types = self._stored_types()
 
             # Attach exporter to builder for relative path lookup
             self.builder.exporter = self
@@ -3879,6 +3972,7 @@ class MaterialXExporter:
         self.logger.info("Strict mode in _export_basic_material: %s", self.strict_mode)
 
         self.builder = MaterialXBuilder(self.material.name, self.logger, self.materialx_version)
+        self.builder.stored_types = self._stored_types()
         self.builder.exporter = self
 
         # Create a basic standard_surface shader outside the nodegraph
@@ -4283,6 +4377,13 @@ class MaterialXExporter:
 
         visit(output_node)
         return dependencies
+
+    def _stored_types(self) -> list[str]:
+        """Types that STORED_PRIMVARS can use in this material: those its own attributes do not."""
+        if not self.stored_positions:
+            return []
+        read = {_mesh_attribute_type(node) for node in self.material.node_tree.nodes if node.type == "ATTRIBUTE"}
+        return [name for name in _STORED_TYPES if name not in read]
 
     def _export_node(self, node: bpy.types.Node) -> str:
         """Export a single node."""
