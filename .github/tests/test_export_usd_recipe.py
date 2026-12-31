@@ -534,6 +534,28 @@ class PrincipledInputsTest(unittest.TestCase):
                 aliases = {("position", "Backfacing"): ("backfacing", "out")} if aliased else {}
                 self.assertEqual(getattr(expr.builder, "output_aliases", {}), aliases)
 
+    def test_position_reads_the_stored_attribute(self) -> None:
+        """Positions come from the mesh where it stores them, per space, and from MaterialX otherwise."""
+        for stored, space, expected in (
+            (True, "world", ("ND_geompropvalue_vector3", {"geomprop": "bk_position"})),
+            (True, "object", ("ND_geompropvalue_vector3", {"geomprop": "bk_object_position"})),
+            (False, "world", ("ND_position_vector3", {})),
+        ):
+            with self.subTest(stored=stored, space=space):
+                expr = SimpleNamespace(builder=SimpleNamespace(stored_positions=stored))
+                expr.add = lambda nodedef, _label, inputs: (nodedef, inputs)
+                self.assertEqual(self.exporter._position(expr, space), expected)  # noqa: SLF001
+
+    def test_recipe_writes_the_attributes_materials_read(self) -> None:
+        """The recipe finds every stored position the exporter can ask for, and nothing else."""
+        recipe = _load_recipe()
+        names = list(self.exporter.POSITION_PRIMVARS.values())
+        ports = "".join(f'<input name="geomprop" type="string" value="{name}" />' for name in ("Col", *names))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.mtlx"
+            path.write_text(f"<materialx><geompropvalue>{ports}</geompropvalue></materialx>", encoding="utf-8")
+            self.assertEqual(recipe._position_attributes(str(path)), names)  # noqa: SLF001
+
 
 class UnrealGlassTest(unittest.TestCase):
     """Opacity of transmissive surfaces exported for Unreal."""

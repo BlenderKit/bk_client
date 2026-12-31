@@ -1380,6 +1380,21 @@ def _map_layer_weight(expr):
     return fresnel
 
 
+POSITION_PRIMVARS = {"world": "bk_position", "object": "bk_object_position"}
+"""Mesh attributes holding the positions Blender shades with, by coordinate space."""
+
+
+def _position(expr, space: str, inputs: dict | None = None):
+    """Surface position in *space*: the stored mesh attribute, or MaterialX's own where meshes do not carry one.
+
+    Viewers scale the asset to their own unit and Maya hands out world positions
+    even for object space, so only stored positions keep a pattern's size.
+    """
+    if getattr(expr.builder, "stored_positions", False):
+        return expr.add("ND_geompropvalue_vector3", "position", {"geomprop": POSITION_PRIMVARS[space]})
+    return expr.add("ND_position_vector3", "position", inputs or {})
+
+
 def _map_geometry(expr):
     """Geometry -> position, except Backfacing: 1 where the normal points away from the viewer.
 
@@ -1394,7 +1409,7 @@ def _map_geometry(expr):
         backfacing = expr.add("ND_ifgreater_float", "backfacing", operands)
         if used == {"Backfacing"}:
             return backfacing
-    position = expr.add("ND_position_vector3", "position", {})
+    position = _position(expr, "world")
     if "Backfacing" in used:
         if not hasattr(expr.builder, "output_aliases"):
             expr.builder.output_aliases = {}
@@ -1686,7 +1701,7 @@ def _map_white_noise(expr):
     elif dims == "1D":
         position = None
     else:
-        position = expr.add("ND_position_vector3", "position", {"space": "object"})
+        position = _position(expr, "object", {"space": "object"})
     if dims in ("1D", "4D") and "W" in names:
         w = expr.named("W", "float")
         offset = expr.add("ND_combine3_vector3", "w", {"in1": w, "in2": w, "in3": w}) if _is_ref(w) else [w, w, w]
@@ -1850,6 +1865,7 @@ class MaterialXBuilder:
     """
 
     exporter: MaterialXExporter | None = None  # Placeholder for exporter reference if needed
+    stored_positions = False  # Whether the meshes carry POSITION_PRIMVARS
 
     def __init__(self, material_name: str, logger, version: str = "1.39"):
         self.material_name = material_name
@@ -1908,6 +1924,12 @@ class MaterialXBuilder:
                 text = f"{float(value):.6g}"
             node.addInput(input_name, port.getType()).setValueString(text)
         return node.getName()
+
+    def add_object_position(self, name: str) -> str | None:
+        """Add a node giving the object-space position, see :func:`_position`."""
+        if self.stored_positions:
+            return self.add_defined_node("ND_geompropvalue_vector3", name, geomprop=POSITION_PRIMVARS["object"])
+        return self.add_defined_node("ND_position_vector3", name)
 
     def connect_source(self, source, to_node: str, to_input: str) -> None:
         """Connect a ``_linked_source`` tuple (or ``(node, output)``) to ``to_node.to_input``."""
@@ -2359,7 +2381,7 @@ class NodeMapper:
         linked = [o.name for o in getattr(node, "outputs", []) if getattr(o, "links", None)]
         primary = linked[0] if linked else "UV"
         if primary in ("Generated", "Object"):
-            return builder.add_node("position", f"position_{node.name}", "vector3")
+            return builder.add_object_position(f"position_{node.name}")
         if primary == "Normal":
             return builder.add_node("normal", f"normal_{node.name}", "vector3")
         return builder.add_node("texcoord", f"texcoord_{node.name}", "vector2")
@@ -2886,7 +2908,7 @@ class NodeMapper:
         vector = _linked_source(builder, input_nodes_by_index, _socket_index(node, "Vector"))
         if vector is None:
             # Blender defaults to Generated coordinates; object-space position is the closest match.
-            vector = (builder.add_defined_node("ND_position_vector3", f"noise_position_{name}"), "out")
+            vector = (builder.add_object_position(f"noise_position_{name}"), "out")
         scaled = builder.add_defined_node(
             "ND_multiply_vector3FA", f"noise_scale_{name}", in2=_input_default(node, "Scale", 5.0)
         )
@@ -2958,9 +2980,9 @@ class NodeMapper:
         if scale_socket is not None and not scale_socket.is_linked:
             scale = float(scale_socket.default_value)
 
-        if not vec_connected and scale != 1.0:
+        if not vec_connected and (scale != 1.0 or builder.stored_positions):
             # Unlinked means Generated coordinates in Blender, which are exported as the position.
-            vec_src = builder.add_node("position", f"position_{node.name}", "vector3")
+            vec_src = builder.add_object_position(f"position_{node.name}")
             vec_connected = True
         if vec_connected and scale != 1.0:
             mul_name = builder.add_node("multiply", f"vorscale_{node.name}", "vector3")
@@ -3674,6 +3696,8 @@ class MaterialXExporter:
         self.mesh_attributes = self.options.get("mesh_attributes", True)
         # Mesh attribute that the target reads as the mesh's vertex colours instead of by name.
         self.vertex_color = self.options.get("vertex_color", "")
+        # Whether the exported meshes carry POSITION_PRIMVARS for materials to read.
+        self.stored_positions = self.options.get("stored_positions", False)
 
         # Phase 3 enhancements
         self.optimize_document = self.options.get("optimize_document", True)
@@ -4357,6 +4381,7 @@ class MaterialXExporter:
             self.builder.input_outputs_by_index = input_outputs_by_index
             self.builder.input_nodes_by_index = input_nodes_by_index
             self.builder.vertex_color = self.vertex_color
+            self.builder.stored_positions = self.stored_positions
             # Pass constant_manager to schema-driven mappers
             node_name = mapper(
                 node,

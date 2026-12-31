@@ -45,7 +45,7 @@ from typing import Any
 
 import bpy  # type: ignore[import-not-found]
 
-EXPORT_FORMAT_VERSION = 10
+EXPORT_FORMAT_VERSION = 11
 """Version of the exported USD layout, written next to it in ``<stem>.export.json``.
 
 Bump it when an export change means cached exports must be redone; callers
@@ -72,6 +72,9 @@ new export (the Client reuses any existing output file).
 - 9: materials that treat back faces differently get the real side of the
   surface instead of colours mixed by the position in the scene. Unreal gets
   the mesh attribute a material reads as vertex colours, not as magenta.
+- 11: meshes store the positions their materials use for patterns, so these
+  keep their size in Maya, where they were 100 times too small (not in Unreal,
+  which cannot read them).
 """
 
 
@@ -1276,6 +1279,57 @@ def _write_vertex_colors(names: dict[str, str]) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Stored positions
+# ---------------------------------------------------------------------------
+# Materials place patterns by position. The apps scale the asset to their own
+# unit and Maya's viewport returns the scaled world position for every space,
+# so the meshes carry the positions Blender uses, in metres.
+
+_POSITION_ATTRIBUTES = ("bk_position", "bk_object_position")  # world and object space, as in the bk_mtlx exporter
+
+
+def _position_attributes(mtlx_path: str) -> list[str]:
+    """Return the stored positions the material in *mtlx_path* reads."""
+    root = ET.parse(mtlx_path).getroot()  # noqa: S314 # nosec B314 - file written by this script
+    read = {port.get("value") for port in root.iter("input") if port.get("name") == "geomprop"}
+    return [name for name in _POSITION_ATTRIBUTES if name in read]
+
+
+def _write_positions(names: dict[str, list[str]]) -> int:
+    """Store the positions each mesh's materials read (*names*: material -> attributes); return the mesh count."""
+    import numpy as np
+
+    bpy.context.view_layer.update()
+    placed: dict[int, Any] = {}  # mesh pointer -> matrix of the object its world positions were written for
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH" or not len(obj.data.vertices):
+            continue
+        wanted = {name for slot in obj.material_slots if slot.material for name in names.get(slot.material.name, ())}
+        if not wanted:
+            continue
+        matrix = obj.matrix_world.copy()
+        if "bk_position" in wanted and placed.get(obj.data.as_pointer(), matrix) != matrix:
+            # World positions differ per object. The USD holds one mesh per object anyway.
+            obj.data = obj.data.copy()
+        mesh = obj.data
+        points = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", points)
+        points = points.reshape(-1, 3)
+        for name in sorted(wanted):
+            values = points
+            if name == "bk_position":
+                world = np.array(matrix)
+                values = points @ world[:3, :3].T + world[:3, 3]
+            existing = mesh.attributes.get(name)
+            if existing is not None:
+                mesh.attributes.remove(existing)
+            attribute = mesh.attributes.new(name, "FLOAT_VECTOR", "POINT")
+            attribute.data.foreach_set("vector", values.astype(np.float32).ravel())
+        placed[mesh.as_pointer()] = matrix
+    return len(placed)
+
+
+# ---------------------------------------------------------------------------
 # UsdPreviewSurface texture choice
 # ---------------------------------------------------------------------------
 # For every shader input, wm.usd_export writes the first image it finds upstream,
@@ -2348,7 +2402,9 @@ def _author_usd_normal_metadata(usd_path: str, normal_map_target: str) -> int:
     return authored
 
 
-def export_materialx_sidecar(out_usd: str, *, normal_map_target: str = "preserve") -> dict:
+def export_materialx_sidecar(
+    out_usd: str, *, normal_map_target: str = "preserve", stored_positions: bool = False
+) -> dict:
     """Export one ``.mtlx`` per used material next to *out_usd*.
 
     Layout (all relative to the .usd directory)::
@@ -2357,6 +2413,9 @@ def export_materialx_sidecar(out_usd: str, *, normal_map_target: str = "preserve
 
     Returns an in-memory mapping (Blender material name -> .mtlx path + status)
     that the caller uses to author the MaterialX reference layer.
+
+    With *stored_positions* the materials read positions from the meshes and each
+    entry lists the attributes needed as ``positions``, for :func:`_write_positions`.
     """
     out_dir = os.path.dirname(os.path.abspath(out_usd)) or "."
     mtlx_dirname = "materials"
@@ -2406,6 +2465,7 @@ def export_materialx_sidecar(out_usd: str, *, normal_map_target: str = "preserve
         "performance_monitoring": False,
         # Unreal's importer has no per-name mesh attributes, only one set of vertex colours.
         "mesh_attributes": normal_map_target != "unreal",
+        "stored_positions": stored_positions,
     }
 
     materials = [m for m in bpy.data.materials if m.users > 0 and m.use_nodes]
@@ -2449,6 +2509,9 @@ def export_materialx_sidecar(out_usd: str, *, normal_map_target: str = "preserve
                     _prepare_mtlx_normals_for_unreal(out_path, material_name=mat.name)
                     _open_mtlx_glass_for_unreal(out_path)
                 _repair_mtlx_types(out_path)
+                positions = _position_attributes(out_path)
+                if positions:
+                    entry["positions"] = positions
                 invalid = _validate_mtlx(out_path)
                 if invalid:
                     # Unreal falls back to usdMtlx's raw prim parse, so this degrades rather than fails.
@@ -2838,8 +2901,12 @@ def export_to_usd(
     mtlx_mapping: dict | None = None
     if export_mtlx:
         status("Exporting MaterialX")
+        # Unreal cannot read mesh attributes by name, and a material asset is used on meshes that have none.
+        stored_positions = mtlx_references and normal_map_target != "unreal" and asset_type.lower() != "material"
         try:
-            mtlx_mapping = export_materialx_sidecar(out_usd, normal_map_target=normal_map_target)
+            mtlx_mapping = export_materialx_sidecar(
+                out_usd, normal_map_target=normal_map_target, stored_positions=stored_positions
+            )
         except Exception as exc:
             if normal_map_target == "unreal":
                 raise RuntimeError(f"Required Unreal MaterialX export failed: {exc}") from exc
@@ -2882,6 +2949,10 @@ def export_to_usd(
     if normal_map_target == "unreal" and mtlx_mapping:
         names = {entry["name"]: entry["vertex_color"] for entry in mtlx_mapping["materials"] if "vertex_color" in entry}
         log(f"vertex colours: wrote {_write_vertex_colors(names)} mesh(es)")
+    if mtlx_mapping:
+        names = {entry["name"]: entry["positions"] for entry in mtlx_mapping["materials"] if "positions" in entry}
+        if names:
+            log(f"positions: stored on {_write_positions(names)} mesh(es)")
     progress(0.68, "Sanitized meshes")
 
     status("Generating USD")
