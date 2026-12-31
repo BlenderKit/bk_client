@@ -460,6 +460,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: bk_client v${{ needs.get_version.outputs.version }}
           draft: false
+          generate_release_notes: true
           fail_on_unmatched_files: true
           files: bk_client.zip
 
