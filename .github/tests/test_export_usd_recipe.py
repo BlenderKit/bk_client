@@ -102,6 +102,8 @@ def _node(kind: str, name: str, inputs: dict | None = None, **attrs: object) -> 
         linked = isinstance(value, SimpleNamespace)
         socket = SimpleNamespace(name=label, enabled=True, default_value=None if linked else value)
         socket.type = "VALUE" if label in ("Factor", "Strength", "Height", "Roughness") else "RGBA"
+        if linked and value.type.startswith(("BSDF_", "MIX_SHADER", "ADD_SHADER")):
+            socket.type = "SHADER"
         socket.is_linked = linked
         socket.links = [SimpleNamespace(from_socket=value.out, to_socket=socket)] if linked else []
         node.inputs.append(socket)
@@ -256,6 +258,40 @@ class SurfaceConversionTest(unittest.TestCase):
         self.assertEqual(self.recipe._convert_glass_shaders(), 1)  # noqa: SLF001
         self.assertEqual({name: socket.default_value for name, socket in sockets.items()}, _PRINCIPLED_INPUTS)
 
+    def test_transparent_with_glossy_is_glass(self) -> None:
+        """Glass built from Transparent and Glossy, blended by a view angle node, is see-through."""
+        clear = _node("BSDF_TRANSPARENT", "clear", {"Color": (1, 1, 1, 1)})
+        glossy = _node("BSDF_GLOSSY", "glossy", {"Color": (0.8, 0.8, 0.8, 1), "Roughness": 0.1, "Normal": (0, 0, 0)})
+        mix = _node("MIX_SHADER", "mix", {"Factor": _node("LAYER_WEIGHT", "angle"), "A": clear, "B": glossy})
+        for socket in mix.inputs:
+            for link in socket.links:
+                link.from_node = link.from_socket.node
+        shaders = self.recipe._surface_shaders(SimpleNamespace(links=[SimpleNamespace(from_node=mix)]))  # noqa: SLF001
+        self.assertEqual(shaders, [clear, glossy])
+        sources = self.recipe._glass_sources(shaders)  # noqa: SLF001
+        self.assertIs(sources["Base Color"], clear.inputs["Color"])
+        self.assertIs(sources["Roughness"], glossy.inputs["Roughness"])
+        for others in ([clear], [glossy], [clear, glossy, _node("BSDF_DIFFUSE", "paint")]):
+            self.assertEqual(self.recipe._glass_sources(others), {})  # noqa: SLF001
+
+    def test_flattened_color_nodes_keep_their_value(self) -> None:
+        """RGB and Value nodes hold their value on the output, which has to survive the flattening of node groups."""
+
+        def node(kind: str, value: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                type=kind,
+                hide=False,
+                mute=False,
+                bl_rna=SimpleNamespace(properties=[]),
+                inputs=[],
+                outputs=[SimpleNamespace(default_value=value)],
+            )
+
+        for kind, value, default in (("RGB", (0.5, 0.0, 0.0, 1.0), (0.5, 0.5, 0.5, 1.0)), ("VALUE", 0.2, 0.5)):
+            copy = node(kind, default)
+            self.recipe._copy_node_state(node(kind, value), copy)  # noqa: SLF001
+            self.assertEqual(copy.outputs[0].default_value, value)
+
     def test_glass_mixed_with_a_principled_is_left_alone(self) -> None:
         """The Principled BSDF is what gets exported there."""
         self._material(self._glass_mix("BSDF_PRINCIPLED"))
@@ -330,6 +366,116 @@ class PrincipledInputsTest(unittest.TestCase):
         self.assertEqual(count, 3)
         self.assertEqual(padded, stops + [(1.0, blue)] * 7)
         self.assertEqual(self.exporter._ramp_stops(stops[:1])[0], 2)  # noqa: SLF001
+
+    def _resting(self, node: SimpleNamespace, output: str = "Result") -> list | None:
+        """The resting value of a node's output."""
+
+        def resolve(socket: SimpleNamespace) -> tuple:
+            if not socket.links:
+                return "value", socket.default_value, None
+            source = socket.links[0].from_socket
+            return "node", source.node, SimpleNamespace(name=names.get(source.node.name, "Color"))
+
+        names = {"geometry": "Normal", "bevel": "Normal"}
+        top = SimpleNamespace(links=[SimpleNamespace(from_socket=node.out)])
+        names[node.name] = output
+        return self.exporter._resting_value(resolve, top)  # noqa: SLF001
+
+    def test_edge_wear_mask_rests(self) -> None:
+        """An edge mask is constant on flat surfaces; one driven by a texture or the view angle is unknown."""
+        geometry, bevel = _node("NEW_GEOMETRY", "geometry"), _node("BEVEL", "bevel")
+        edges = _node("MIX", "edges", {"Factor": 1.0, "A": geometry, "B": bevel}, blend_type="DIFFERENCE")
+        self.assertEqual(self._resting(edges), [0.0, 0.0, 0.0])
+        invert = SimpleNamespace(evaluate=lambda x: (1 - x, 1 - x, 1 - x, 1))
+        ramp = _node("VALTORGB", "ramp", {"Factor": edges}, color_ramp=invert)
+        self.assertEqual(self._resting(ramp, "Color"), [1.0, 1.0, 1.0])
+        for kind in ("TEX_IMAGE", "LAYER_WEIGHT"):
+            unknown = _node("MIX", "mask", {"Factor": 1.0, "A": edges, "B": _node(kind, "x")}, blend_type="ADD")
+            self.assertIsNone(self._resting(unknown))
+        off = _node("MIX", "off", {"Factor": 0.0, "A": edges, "B": _node("TEX_IMAGE", "x")}, blend_type="ADD")
+        self.assertEqual(self._resting(off), [0.0, 0.0, 0.0])
+
+    def _expr(self, *sockets: object) -> tuple[mock.MagicMock, list]:
+        """An expression with these input values; returns it and the list its nodes are added to."""
+        added = []
+
+        def add(nodedef: str, label: str, inputs: dict) -> tuple[str, str]:
+            added.append((nodedef, inputs))
+            return (label, "out")
+
+        expr = mock.MagicMock()
+        expr.builder = SimpleNamespace()
+        expr.socket = lambda index, _type: sockets[index]
+        expr.named = lambda _name, _type: sockets[0]
+        expr.plus, expr.minus, expr.mul = (lambda a, b: a + b), (lambda a, b: a - b), (lambda a, b: a * b)
+        expr.add = add
+        return expr, added
+
+    def test_ambient_occlusion_is_open(self) -> None:
+        """Ambient Occlusion gives its colour and full light instead of the magenta placeholder."""
+        expr, added = self._expr([1.0, 1.0, 1.0])
+        color = self.exporter._map_ambient_occlusion(expr)  # noqa: SLF001
+        self.assertEqual(added[0], ("ND_constant_color3", {"value": [1.0, 1.0, 1.0]}))
+        self.assertEqual(expr.builder.output_aliases, {(color[0], "AO"): ("ao", "out")})
+        expr, added = self._expr(("paint", "out"))
+        self.exporter._map_ambient_occlusion(expr)  # noqa: SLF001
+        self.assertEqual(added[0], ("ND_multiply_color3FA", {"in1": ("paint", "out"), "in2": 1.0}))
+
+    def test_bright_contrast(self) -> None:
+        """The colour is scaled by the contrast and shifted by brightness less half the contrast."""
+        expr, added = self._expr(("paint", "out"), 0.3, 0.2)
+        self.exporter._map_bright_contrast(expr)  # noqa: SLF001
+        self.assertEqual(added[0][1], {"in1": ("paint", "out"), "in2": 1.2})
+        self.assertAlmostEqual(added[1][1]["in2"], 0.2)
+        self.assertEqual(added[2], ("ND_max_color3FA", {"in1": ("offset", "out"), "in2": 0.0}))
+
+    def test_bevel_keeps_the_normal(self) -> None:
+        """A linked normal goes through; otherwise shading normals may leave the surface's own unconnected."""
+        expr, _added = self._expr(("bump", "out"))
+        with mock.patch.object(self.exporter, "_socket_index", return_value=0):
+            expr.linked = lambda _index: True
+            self.assertEqual(self.exporter._map_bevel(expr), ("bump", "out"))  # noqa: SLF001
+            expr.linked = lambda _index: False
+            self.exporter._map_bevel(expr)  # noqa: SLF001
+        self.assertEqual(expr.builder.plain_normals, {"normal"})
+
+    def _curves(self, combined: object, color: object, factor: object) -> tuple[object, list]:
+        """Map an RGB Curves node whose combined curve is *combined*; return the result and the added nodes."""
+        added = []
+
+        def add(nodedef: str, _label: str, inputs: dict) -> tuple[str, str]:
+            added.append((nodedef, inputs))
+            return (f"n{len(added)}", "out")
+
+        expr = mock.MagicMock()
+        expr.node.mapping.curves = [lambda x: x, lambda x: x, lambda x: x, combined]
+        expr.node.mapping.evaluate = lambda curve, x: curve(x)
+        expr.socket = lambda index, _type: (factor, color)[index]
+        expr.add = add
+        return self.exporter._map_curve_rgb(expr), added  # noqa: SLF001
+
+    def test_straight_rgb_curves_pass_the_color(self) -> None:
+        """The colour goes through, never the factor."""
+        result, added = self._curves(lambda x: x, ("paint", "out"), ("angle", "out"))
+        self.assertEqual((result, added), (("paint", "out"), []))
+
+    def test_rgb_curves_are_baked(self) -> None:
+        """Each channel gets a ramp, blended with the colour by the factor; plain colours are computed."""
+        _result, added = self._curves(lambda x: x * x, ("paint", "out"), ("angle", "out"))
+        ramps = [inputs for nodedef, inputs in added if nodedef == "ND_ramp"]
+        self.assertEqual(len(ramps), 3)
+        self.assertAlmostEqual(ramps[0]["color4"][0], (3 / 9) ** 2)
+        self.assertEqual(added[-1][0], "ND_mix_color3")
+        self.assertEqual((added[-1][1]["bg"], added[-1][1]["mix"]), (("paint", "out"), ("angle", "out")))
+        _result, added = self._curves(lambda x: x * x, [0.5, 1.0, 0.0], 1.0)
+        self.assertEqual(added, [("ND_constant_color3", {"value": [0.25, 1.0, 0.0]})])
+
+    def test_undriven_ramp_is_one_color(self) -> None:
+        """A ramp with nothing connected becomes the colour at its own factor."""
+        ramp = SimpleNamespace(evaluate=lambda x: (x, 0.0, 0.0, 1.0))
+        builder = mock.MagicMock()
+        self.exporter.NodeMapper.map_color_ramp(_node("VALTORGB", "r", {"Fac": 0.25}, color_ramp=ramp), builder, {}, {})
+        builder.add_node.assert_called_once_with("constant", "colorramp_r", "color4", value=[0.25, 0.0, 0.0, 1.0])
 
     def test_math_operands(self) -> None:
         """Multiply Add uses all three values, and comparisons return 0 or 1."""

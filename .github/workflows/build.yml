@@ -467,8 +467,8 @@ jobs:
   make_blenderkit_tests_matrix:
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
-      matrix_small: ${{ steps.set-matrix.outputs.matrix_small }}
+      # Only the newest version of each Blender major; the add-on repository tests all of them.
+      matrix: ${{ steps.set-matrix.outputs.matrix_small }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -484,7 +484,6 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 6 # jobs start in the order of the matrix: latest versions first
       matrix: ${{ fromJSON(needs.make_blenderkit_tests_matrix.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
@@ -520,7 +519,7 @@ jobs:
           version: ${{ matrix.version }}
           sha: ${{ matrix.sha }}
           download_url: ${{ matrix.download_url }}
-          required: ${{ matrix.required }}
+          required: "false" # the Blender server often refuses downloads: warn, do not fail
       - name: TEST
         if: steps.blender.outputs.available == 'true'
         env:
@@ -530,14 +529,13 @@ jobs:
 
   blenderkit_TESTS_debian_x86_64:
     name: TESTS debian (${{ matrix.version }})
-    # All versions are tested on Ubuntu, here only the newest one of each major.
     needs: [make_blenderkit_tests_matrix, build_linux_x86_64, get_version]
     continue-on-error: true
     runs-on: ubuntu-latest
     container: debian:latest
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.make_blenderkit_tests_matrix.outputs.matrix_small) }}
+      matrix: ${{ fromJSON(needs.make_blenderkit_tests_matrix.outputs.matrix) }}
     steps:
       - run: apt update
       - run: apt install -y python3 curl xz-utils zstd git libxrender1 libxxf86vm1 libxi6 libxfixes3 libxkbcommon0 libsm6 libgl1
@@ -574,7 +572,7 @@ jobs:
           version: ${{ matrix.version }}
           sha: ${{ matrix.sha }}
           download_url: ${{ matrix.download_url }}
-          required: ${{ matrix.required }}
+          required: "false" # the Blender server often refuses downloads: warn, do not fail
       - name: TEST
         if: steps.blender.outputs.available == 'true'
         env:
@@ -583,14 +581,13 @@ jobs:
 
   blenderkit_TESTS_fedora_x86_64:
     name: TESTS fedora (${{ matrix.version }})
-    # All versions are tested on Ubuntu, here only the newest one of each major.
     needs: [make_blenderkit_tests_matrix, build_linux_x86_64, get_version]
     continue-on-error: true
     runs-on: ubuntu-latest
     container: fedora:latest
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.make_blenderkit_tests_matrix.outputs.matrix_small) }}
+      matrix: ${{ fromJSON(needs.make_blenderkit_tests_matrix.outputs.matrix) }}
     steps:
       - run: dnf install -y zstd git libXrender libXxf86vm libXi libXfixes mesa-libGL libxkbcommon libSM
       - run: git config --global --add safe.directory $PWD
@@ -625,7 +622,7 @@ jobs:
           version: ${{ matrix.version }}
           sha: ${{ matrix.sha }}
           download_url: ${{ matrix.download_url }}
-          required: ${{ matrix.required }}
+          required: "false" # the Blender server often refuses downloads: warn, do not fail
       - name: TEST
         if: steps.blender.outputs.available == 'true'
         env:

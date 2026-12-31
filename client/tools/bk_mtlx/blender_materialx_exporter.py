@@ -424,9 +424,6 @@ NODE_SCHEMAS = {
     "GABOR_TEXTURE": [
         {"blender": "Vector", "mtlx": "position", "type": "vector3", "category": "color3"},
     ],
-    "CURVE_RGB": [
-        {"blender": "Color", "mtlx": "in", "type": "color3", "category": "color3"},
-    ],
     "CLAMP": [
         {"blender": "Value", "mtlx": "in", "type": "color3", "category": "color3"},
         {"blender": "Min", "mtlx": "low", "type": "color3", "category": "color3"},
@@ -1163,6 +1160,76 @@ def _is_ref(value) -> bool:
     return isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], str)
 
 
+_RESTING_MATH = {
+    "ADD": lambda a, b: a + b,
+    "SUBTRACT": lambda a, b: a - b,
+    "MULTIPLY": lambda a, b: a * b,
+    "POWER": lambda a, b: a**b if a >= 0 else 0.0,
+    "MINIMUM": min,
+    "MAXIMUM": max,
+    "GREATER_THAN": lambda a, b: float(a > b),
+    "LESS_THAN": lambda a, b: float(a < b),
+}
+_RESTING_MIX = {
+    "MIX": lambda _a, b: b,
+    "ADD": lambda a, b: a + b,
+    "SUBTRACT": lambda a, b: a - b,
+    "MULTIPLY": lambda a, b: a * b,
+    "DIFFERENCE": lambda a, b: abs(a - b),
+    "DARKEN": min,
+    "LIGHTEN": max,
+}
+
+
+def _resting_value(resolve, socket, depth: int = 0):  # noqa: PLR0911
+    """The value a mask has on a plain, flat part of the surface, as three channels; None when that is not certain.
+
+    Edge wear and dirt masks compare the normal with a Bevel or read Ambient Occlusion,
+    so away from edges and crevices they are constant. Textures and view angles are not.
+    ``resolve`` is the exporter's ``_resolve_input_source``.
+    """
+    kind, node, from_socket = resolve(socket) if depth < 64 else ("none", None, None)
+    if kind == "value" and node is not None:
+        return [float(v) for v in list(node)[:3]] if hasattr(node, "__len__") else [float(node)] * 3
+    if kind != "node":
+        return None
+
+    def values(*names):
+        sockets = [s for s in node.inputs if getattr(s, "enabled", True) and s.name in names]
+        return [_resting_value(resolve, s, depth + 1) for s in sockets]
+
+    output = from_socket.name
+    if node.type == "BEVEL" or (node.type == "NEW_GEOMETRY" and output in ("Normal", "True Normal")):
+        return [0.0, 0.0, 1.0]  # only ever compared with each other
+    if node.type == "AMBIENT_OCCLUSION":
+        return [1.0] * 3 if output == "AO" else values("Color")[0]
+    if node.type in ("RGB", "VALUE"):
+        value = node.outputs[0].default_value
+        return [float(v) for v in list(value)[:3]] if hasattr(value, "__len__") else [float(value)] * 3
+    if node.type == "VALTORGB":
+        factor = values("Fac", "Factor")[0]
+        return None if factor is None else [float(v) for v in list(node.color_ramp.evaluate(sum(factor) / 3))[:3]]
+    if node.type == "SEPARATE_COLOR" and getattr(node, "mode", "RGB") == "RGB":
+        color = values("Color")[0]
+        return None if color is None else [color[("Red", "Green", "Blue").index(output)]] * 3
+    if node.type == "VECT_MATH" and node.operation == "DOT_PRODUCT":
+        a, b = values("Vector")[:2]
+        return None if a is None or b is None else [sum(x * y for x, y in zip(a, b, strict=True))] * 3
+    if node.type == "MATH" and node.operation in _RESTING_MATH:
+        a, b = values("Value")[:2]
+        return None if a is None or b is None else [_RESTING_MATH[node.operation](sum(a) / 3, sum(b) / 3)] * 3
+    if node.type in ("MIX", "MIX_RGB") and node.blend_type in _RESTING_MIX:
+        factor, a, b = (values(*names)[0] for names in (("Fac", "Factor"), ("A", "Color1"), ("B", "Color2")))
+        if factor is None:
+            return None
+        weight = min(max(sum(factor) / 3, 0.0), 1.0)
+        if a is None or weight == 0.0:
+            return a
+        blend = _RESTING_MIX[node.blend_type]
+        return None if b is None else [x * (1 - weight) + blend(x, y) * weight for x, y in zip(a, b, strict=True)]
+    return None
+
+
 class _Expr:
     """Expand one Blender node into several MaterialX nodes built from pinned stdlib nodedefs.
 
@@ -1333,6 +1400,78 @@ def _map_geometry(expr):
             expr.builder.output_aliases = {}
         expr.builder.output_aliases[(position[0], "Backfacing")] = backfacing
     return position
+
+
+def _curve_tables(mapping, samples: int = 10) -> list[list[float]]:
+    """``samples`` values over 0..1 of the R, G and B curve, each after the combined (C) curve."""
+    mapping.initialize()
+    red, green, blue, combined = mapping.curves
+    combined_values = [mapping.evaluate(combined, i / (samples - 1)) for i in range(samples)]
+    return [[mapping.evaluate(curve, value) for value in combined_values] for curve in (red, green, blue)]
+
+
+def _map_curve_rgb(expr):
+    """RGB Curves (Fac, Color) -> Color, with each curve as a 10-stop ramp; straight curves cost nothing."""
+    color = expr.socket(1, "color3")
+    tables = _curve_tables(expr.node.mapping)
+    last = len(tables[0]) - 1
+    if all(abs(value - i / last) < 1e-3 for table in tables for i, value in enumerate(table)):
+        curved = color
+    elif _is_ref(color):
+        channels = []
+        for index, table in enumerate(tables):
+            channel = expr.add("ND_extract_color3", "channel", {"in": color, "index": index})
+            coordinate = expr.add("ND_convert_float_vector2", "coordinate", {"in": channel})
+            stops = {"interpolation": 0, "num_intervals": len(table), "texcoord": coordinate}
+            for i, value in enumerate(table):
+                stops[f"interval{i + 1}"] = i / last
+                stops[f"color{i + 1}"] = [value, value, value, 1.0]
+            ramp = expr.add("ND_ramp", "curve", stops)
+            channels.append(expr.add("ND_extract_color4", "curved", {"in": ramp, "index": 0}))
+        curved = expr.add("ND_combine3_color3", "curves", {f"in{i + 1}": c for i, c in enumerate(channels)})
+    else:
+        mapping = expr.node.mapping
+        combined = mapping.curves[3]
+        curved = [mapping.evaluate(c, mapping.evaluate(combined, v)) for c, v in zip(mapping.curves, color)]
+    factor = expr.socket(0, "float")
+    if curved != color and factor != 1.0:
+        curved = expr.add("ND_mix_color3", "mix", {"bg": color, "fg": curved, "mix": factor})
+    if not _is_ref(curved):
+        curved = expr.add("ND_constant_color3", "constant", {"value": curved})
+    return curved
+
+
+def _map_ambient_occlusion(expr):
+    """Ambient Occlusion -> its colour, as if nothing were near: materials cannot measure the distance to geometry."""
+    color = expr.named("Color", "color3")
+    if _is_ref(color):  # a node of its own, for the AO output to be registered on
+        color = expr.add("ND_multiply_color3FA", "unoccluded", {"in1": color, "in2": 1.0})
+    else:
+        color = expr.add("ND_constant_color3", "unoccluded", {"value": color})
+    if not hasattr(expr.builder, "output_aliases"):
+        expr.builder.output_aliases = {}
+    expr.builder.output_aliases[(color[0], "AO")] = expr.add("ND_constant_float", "ao", {"value": 1.0})
+    return color
+
+
+def _map_bevel(expr):
+    """Bevel -> the normal it would round off: the linked one, or else the surface's own."""
+    index = _socket_index(expr.node, "Normal")
+    if expr.linked(index):
+        return expr.socket(index, "vector3")
+    normal = expr.add("ND_normal_vector3", "normal", {"space": "world"})
+    # Shading normal inputs already default to it, and are left unconnected.
+    expr.builder.plain_normals = {*getattr(expr.builder, "plain_normals", ()), normal[0]}
+    return normal
+
+
+def _map_bright_contrast(expr):
+    """Bright/Contrast: color * (1 + contrast) + brightness - contrast / 2, never negative."""
+    color, bright, contrast = expr.socket(0, "color3"), expr.socket(1, "float"), expr.socket(2, "float")
+    scaled = expr.add("ND_multiply_color3FA", "gain", {"in1": color, "in2": expr.plus(1.0, contrast)})
+    offset = expr.minus(bright, expr.mul(0.5, contrast))
+    shifted = expr.add("ND_add_color3FA", "offset", {"in1": scaled, "in2": offset})
+    return expr.add("ND_max_color3FA", "positive", {"in1": shifted, "in2": 0.0})
 
 
 def _map_rgb_to_bw(expr):
@@ -1920,7 +2059,7 @@ class NodeMapper:
             "TEX_MAGIC": NodeMapper.map_magic_texture_enhanced,
             "TEX_BRICK": NodeMapper.map_brick_texture_enhanced,
             "TEX_GABOR": NodeMapper.map_gabor_texture_enhanced,
-            "CURVE_RGB": NodeMapper.map_curve_rgb_enhanced,
+            "CURVE_RGB": _expr_mapper(_map_curve_rgb),
             "CLAMP": NodeMapper.map_clamp_enhanced,
             "MAP_RANGE": NodeMapper.map_map_range_enhanced,
             "MAPPING": NodeMapper.map_mapping,
@@ -1938,8 +2077,9 @@ class NodeMapper:
             "HSV_TO_RGB": NodeMapper.map_hsvtorgb,
             "RGB_TO_HSV": NodeMapper.map_rgbtohsv,
             "LUMINANCE": NodeMapper.map_luminance,
-            "BRIGHT_CONTRAST": NodeMapper.map_contrast,
-            "BRIGHTCONTRAST": NodeMapper.map_contrast,  # Blender node.type for Bright/Contrast
+            "BRIGHTCONTRAST": _expr_mapper(_map_bright_contrast),
+            "AMBIENT_OCCLUSION": _expr_mapper(_map_ambient_occlusion),
+            "BEVEL": _expr_mapper(_map_bevel),
             "HUE_SAT": NodeMapper.map_hue_saturation,
             "GAMMA": NodeMapper.map_gamma,
             "BLACKBODY": NodeMapper.map_blackbody,
@@ -2715,7 +2855,7 @@ class NodeMapper:
         exported_nodes=None,
     ) -> str:
         """Enhanced gradient texture mapping with type-safe input creation."""
-        return map_node_with_schema_enhanced(
+        node_name = map_node_with_schema_enhanced(
             node,
             builder,
             NODE_SCHEMAS["GRADIENT_TEXTURE"],
@@ -2724,6 +2864,12 @@ class NodeMapper:
             constant_manager,
             exported_nodes,
         )
+        # Both ends default to black in MaterialX, and Unreal does not compile a ramp without them.
+        for side, value in (("valuel", 0.0), ("valuer", 1.0)):
+            builder.library_builder.node_builder.create_mtlx_input(
+                builder.nodes[node_name], side, value=[value] * 3, node_type="ramplr", category="color3"
+            )
+        return node_name
 
     @staticmethod
     def map_noise_texture_enhanced(
@@ -2812,6 +2958,10 @@ class NodeMapper:
         if scale_socket is not None and not scale_socket.is_linked:
             scale = float(scale_socket.default_value)
 
+        if not vec_connected and scale != 1.0:
+            # Unlinked means Generated coordinates in Blender, which are exported as the position.
+            vec_src = builder.add_node("position", f"position_{node.name}", "vector3")
+            vec_connected = True
         if vec_connected and scale != 1.0:
             mul_name = builder.add_node("multiply", f"vorscale_{node.name}", "vector3")
             builder.add_connection(vec_src, "out", mul_name, "in1")
@@ -2911,27 +3061,6 @@ class NodeMapper:
             builder,
             NODE_SCHEMAS["GABOR_TEXTURE"],
             "noise3d",
-            "color3",
-            constant_manager,
-            exported_nodes,
-        )
-
-    @staticmethod
-    def map_curve_rgb_enhanced(
-        node,
-        builder: MaterialXBuilder,
-        input_nodes: dict,  # noqa: ARG004
-        input_nodes_by_index: dict | None = None,  # noqa: ARG004
-        blender_node=None,  # noqa: ARG004
-        constant_manager=None,
-        exported_nodes=None,
-    ) -> str:
-        """Enhanced RGB curves mapping with type-safe input creation."""
-        return map_node_with_schema_enhanced(
-            node,
-            builder,
-            NODE_SCHEMAS["CURVE_RGB"],
-            "curve",
             "color3",
             constant_manager,
             exported_nodes,
@@ -3194,7 +3323,12 @@ class NodeMapper:
         constant_manager=None,  # noqa: ARG004
         exported_nodes=None,
     ) -> str:
-        """Map ColorRamp node to MaterialX ramp node."""
+        """Map ColorRamp node to MaterialX ramp node, or to one colour when nothing drives it."""
+        if 0 not in (input_nodes_by_index or {}) and not node.inputs[0].is_linked:
+            # Unreal does not compile a ramp without a coordinate.
+            color = [float(v) for v in node.color_ramp.evaluate(node.inputs[0].default_value)]
+            return builder.add_node("constant", f"colorramp_{node.name}", "color4", value=color)
+
         # Create ramp node with proper type - use color4 since ramp outputs color4
         node_name = builder.add_node("ramp", f"colorramp_{node.name}", "color4")
 
@@ -3283,19 +3417,6 @@ class NodeMapper:
     ):
         """Map Luminance node to MaterialX luminance node."""
         return builder.add_node("luminance", f"luminance_{node.name}", "float")
-
-    @staticmethod
-    def map_contrast(
-        node,
-        builder,
-        input_nodes,  # noqa: ARG004
-        input_nodes_by_index=None,  # noqa: ARG004
-        blender_node=None,  # noqa: ARG004
-        constant_manager=None,  # noqa: ARG004
-        exported_nodes=None,  # noqa: ARG004
-    ):
-        """Map Bright/Contrast node to MaterialX contrast node."""
-        return builder.add_node("contrast", f"contrast_{node.name}", "color3")
 
     @staticmethod
     def map_hue_saturation(
@@ -3815,11 +3936,11 @@ class MaterialXExporter:
         if node.type == "BSDF_PRINCIPLED":
             return node
         if node.type == "MIX_SHADER":
-            fac_kind, fac_value, _ = self._resolve_input_source(node.inputs[0])
+            factor = _resting_value(self._resolve_input_source, node.inputs[0])
             first, second = node.inputs[1], node.inputs[2]
-            # Constant factor: take the heavier side. A driven factor (Fresnel/Layer Weight rims,
-            # masks) is small where the surface faces the viewer, so the first shader dominates.
-            order = (second, first) if fac_kind == "value" and float(fac_value or 0.0) > 0.5 else (first, second)
+            # Known factor: take the heavier side. Any other (Fresnel/Layer Weight rims, textures)
+            # is small where the surface faces the viewer, so the first shader dominates.
+            order = (second, first) if factor is not None and sum(factor) / 3 > 0.5 else (first, second)
             for branch in order:
                 found = self._principled_feeding(branch, depth + 1)
                 if found is not None:
@@ -4213,6 +4334,8 @@ class MaterialXExporter:
                 if input_node not in self.exported_nodes:
                     self._export_node(input_node)
                 source_name, source_output = self._source_ref(input_node, from_socket)
+                if source_name in getattr(self.builder, "plain_normals", ()) and input_socket.name in _NORMAL_INPUTS:
+                    continue
                 if source_name in self._placeholders and self._takes_normal(node, input_socket):
                     self.logger.warning(
                         "    Input '%s' of %s left unconnected: its source is unsupported",
