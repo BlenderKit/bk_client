@@ -74,7 +74,8 @@ new export (the Client reuses any existing output file).
   the mesh attribute a material reads as vertex colours, not as magenta.
 - 11: meshes store the positions their materials use for patterns, so these
   keep their size in Maya, where they were 100 times too small (not in Unreal,
-  which cannot read them).
+  which cannot read them). Box-projected images are placed by the side the
+  surface faces instead of being smeared along it.
 """
 
 
@@ -1285,14 +1286,16 @@ def _write_vertex_colors(names: dict[str, str]) -> int:
 # unit and Maya's viewport returns the scaled world position for every space,
 # so the meshes carry the positions Blender uses, in metres.
 
-_POSITION_ATTRIBUTES = ("bk_position", "bk_object_position")  # world and object space, as in the bk_mtlx exporter
+# World and object space positions and object space normals, as in the bk_mtlx exporter.
+# Each can also be stored as a colour, named with a "4" at the end.
+_POSITION_ATTRIBUTES = ("bk_position", "bk_object_position", "bk_object_normal")
 
 
 def _position_attributes(mtlx_path: str) -> list[str]:
     """Return the stored positions the material in *mtlx_path* reads."""
     root = ET.parse(mtlx_path).getroot()  # noqa: S314 # nosec B314 - file written by this script
     read = {port.get("value") for port in root.iter("input") if port.get("name") == "geomprop"}
-    return [name for name in _POSITION_ATTRIBUTES if name in read]
+    return [name for base in _POSITION_ATTRIBUTES for name in (base, f"{base}4") if name in read]
 
 
 def _write_positions(names: dict[str, list[str]]) -> int:
@@ -1308,7 +1311,7 @@ def _write_positions(names: dict[str, list[str]]) -> int:
         if not wanted:
             continue
         matrix = obj.matrix_world.copy()
-        if "bk_position" in wanted and placed.get(obj.data.as_pointer(), matrix) != matrix:
+        if wanted & {"bk_position", "bk_position4"} and placed.get(obj.data.as_pointer(), matrix) != matrix:
             # World positions differ per object. The USD holds one mesh per object anyway.
             obj.data = obj.data.copy()
         mesh = obj.data
@@ -1316,15 +1319,23 @@ def _write_positions(names: dict[str, list[str]]) -> int:
         mesh.vertices.foreach_get("co", points)
         points = points.reshape(-1, 3)
         for name in sorted(wanted):
-            values = points
-            if name == "bk_position":
+            values, domain = points, "POINT"
+            if name.startswith("bk_position"):
                 world = np.array(matrix)
                 values = points @ world[:3, :3].T + world[:3, 3]
+            elif name.startswith("bk_object_normal"):
+                values, domain = np.empty(len(mesh.loops) * 3, dtype=np.float32), "CORNER"
+                mesh.corner_normals.foreach_get("vector", values)
+                values = values.reshape(-1, 3)
             existing = mesh.attributes.get(name)
             if existing is not None:
                 mesh.attributes.remove(existing)
-            attribute = mesh.attributes.new(name, "FLOAT_VECTOR", "POINT")
-            attribute.data.foreach_set("vector", values.astype(np.float32).ravel())
+            kind, field = "FLOAT_VECTOR", "vector"
+            if name.endswith("4"):
+                kind, field = "FLOAT_COLOR", "color"
+                values = np.column_stack([values, np.ones(len(values))])
+            attribute = mesh.attributes.new(name, kind, domain)
+            attribute.data.foreach_set(field, values.astype(np.float32).ravel())
         placed[mesh.as_pointer()] = matrix
     return len(placed)
 

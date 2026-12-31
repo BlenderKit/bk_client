@@ -520,7 +520,7 @@ class PrincipledInputsTest(unittest.TestCase):
         for used, aliased in (({"Backfacing"}, False), ({"Backfacing", "Position"}, True), ({"Position"}, False)):
             with self.subTest(used=used):
                 expr, added = mock.MagicMock(), {}
-                expr.builder = SimpleNamespace()
+                expr.builder = SimpleNamespace(add_stored=lambda _kind, _name: None)
                 names = ("Position", "Backfacing")
                 expr.node.outputs = [SimpleNamespace(name=name, is_linked=name in used) for name in names]
                 expr.add = lambda _nodedef, label, inputs, added=added: added.update({label: inputs}) or (label, "out")
@@ -534,22 +534,35 @@ class PrincipledInputsTest(unittest.TestCase):
                 aliases = {("position", "Backfacing"): ("backfacing", "out")} if aliased else {}
                 self.assertEqual(getattr(expr.builder, "output_aliases", {}), aliases)
 
-    def test_position_reads_the_stored_attribute(self) -> None:
-        """Positions come from the mesh where it stores them, per space, and from MaterialX otherwise."""
-        for stored, space, expected in (
-            (True, "world", ("ND_geompropvalue_vector3", {"geomprop": "bk_position"})),
-            (True, "object", ("ND_geompropvalue_vector3", {"geomprop": "bk_object_position"})),
-            (False, "world", ("ND_position_vector3", {})),
-        ):
-            with self.subTest(stored=stored, space=space):
-                expr = SimpleNamespace(builder=SimpleNamespace(stored_positions=stored))
+    def _builder(self, stored_types: list[str]) -> SimpleNamespace:
+        """Fake builder that records the nodes added by the real ``add_stored``."""
+        builder = SimpleNamespace(stored_types=stored_types, stored={}, added=[], connect_source=mock.Mock())
+        builder.add_defined_node = lambda nodedef, name, **values: builder.added.append((nodedef, values)) or name
+        builder.add_stored = lambda kind, name: self.exporter.MaterialXBuilder.add_stored(builder, kind, name)
+        return builder
+
+    def test_stored_values_never_share_a_type(self) -> None:
+        """Maya mixes up attributes of one type, so each gets its own and the third gets none."""
+        builder = self._builder(["vector3", "color4"])
+        names = [builder.add_stored(kind, kind) for kind in ("world", "object", "normal", "world")]
+        self.assertEqual(names, ["world", "object", None, "world"])
+        read = [(nodedef, values["geomprop"]) for nodedef, values in builder.added if values]
+        world = ("ND_geompropvalue_vector3", "bk_position")
+        self.assertEqual(read, [world, ("ND_geompropvalue_color4", "bk_object_position4"), world])
+
+    def test_position_falls_back_to_materialx(self) -> None:
+        """Materials whose meshes store nothing use MaterialX's own position."""
+        for types, expected in ((["vector3"], ("position_Geometry", "out")), ([], ("ND_position_vector3", {}))):
+            with self.subTest(types=types):
+                expr = SimpleNamespace(builder=self._builder(types), node=SimpleNamespace(name="Geometry"))
                 expr.add = lambda nodedef, _label, inputs: (nodedef, inputs)
-                self.assertEqual(self.exporter._position(expr, space), expected)  # noqa: SLF001
+                self.assertEqual(self.exporter._position(expr, "world"), expected)  # noqa: SLF001
 
     def test_recipe_writes_the_attributes_materials_read(self) -> None:
-        """The recipe finds every stored position the exporter can ask for, and nothing else."""
+        """The recipe finds every stored attribute the exporter can ask for, and nothing else."""
         recipe = _load_recipe()
-        names = list(self.exporter.POSITION_PRIMVARS.values())
+        suffixes = self.exporter._STORED_TYPES.values()  # noqa: SLF001
+        names = [base + suffix for base in self.exporter.STORED_PRIMVARS.values() for suffix in suffixes]
         ports = "".join(f'<input name="geomprop" type="string" value="{name}" />' for name in ("Col", *names))
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "m.mtlx"
